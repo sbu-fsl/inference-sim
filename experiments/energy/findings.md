@@ -98,3 +98,86 @@ E4, parallelism: Llama-3.1-70B, burst of 1,024 requests (512 in / 384 out), max_
 | TP2 (2 GPUs) | 568 | 1.835 | 704.7 | 60.6 ms | 617 s |
 | TP4 (4 GPUs) | 688 | 0.734 | 281.9 | 63.6 ms | 88 s |
 | TP8 (8 GPUs) | 686 | 1.006 | 386.4 | 42.4 ms | 62 s |
+
+## Different GPUs: H100 vs B200 (study 2)
+
+ML.ENERGY publishes measurements for two GPUs, H100 SXM and B200. The same four catalog
+models were run on both (H100: 36 points, B200: 40 points; Llama-3.1-70B is TP4 on H100 and
+TP2 on B200). B200 zero-shot constants are the H100 ones scaled by TDP (1000 W / 700 W),
+because Vidur-Energy publishes H100 only. Peak BF16 is taken from the catalog (2250 TFLOPS).
+Every regime calibrates on Llama-3.1-8B of that GPU and scores the other three models.
+
+| Regime | Model | H100 MAPE | H100 MdAPE | H100 MAE | B200 MAPE | B200 MdAPE | B200 MAE |
+|---|---|---|---|---|---|---|---|
+| Zero-shot | TDP | 35.8% | 33.3% | 175 W | 26.2% | 19.4% | 187 W |
+| Zero-shot | A (Vidur-Energy constants) | 39.1% | 32.5% | 188 W | 44.1% | 44.3% | 343 W |
+| Calibrated | Constant mean | 22.4% | 19.9% | 106 W | 25.5% | 29.0% | 221 W |
+| Calibrated | **A** | **13.2%** | **12.3%** | **70 W** | 24.2% | 24.0% | 212 W |
+| **Unseen GPU** | **A fitted on the other GPU, TDP-scaled** | 23.8% | 26.2% | 144 W | **19.9%** | **10.5%** | **127 W** |
+
+The unseen-GPU row is scored on all points of the target GPU, since none of them was fitted.
+
+| Quantity | H100 | B200 |
+|---|---|---|
+| Simulated ITL error | 24.6% | 34.2% |
+| Simulated throughput error | 19.1% | 37.9% |
+| Calibrated A J/token MAPE (held-out) | 46.1% | 31.1% |
+| Rank ρ of configurations by J/token (calibrated A) | 0.998 | 0.986 |
+| Mean TDP / measured power | 1.36× | 1.26× |
+
+Per-model held-out error, calibrated A:
+
+| Model | H100 | B200 |
+|---|---|---|
+| Llama-3.1-8B (calibration) | 0.3% | 8.1% |
+| Qwen3-14B | 12.3% | 25.4% |
+| Llama-3.1-70B | 17.2% | 35.7% |
+| Qwen3-30B-A3B | 4.9% | 13.6% |
+
+Why B200 is worse:
+- The B200 calibration data is not monotone. Llama-3.1-8B power is 639, 667, 576, 616, **449**, 540,
+  576, 600 and 691 W from batch 8 to 2048. At batch 128, ML.ENERGY's own throughput falls
+  (5589 → 4570 tok/s) and ITL triples (9.0 → 26.7 ms), which points to a change in how vLLM runs
+  that step. BLIS does not model that change.
+- So the B200 fit is non-physical: floor 669 W is above max 577 W, and γ and MFU_sat sit on the
+  grid edges (1.5 and 0.05). Calibrated A beats the constant baseline by only 1.3 points.
+- The H100 fit, scaled by TDP, predicts B200 better than the B200 fit does (19.9% vs 24.2% MAPE,
+  10.5% vs 24.0% MdAPE). The reverse (B200 fit on H100) is poor (23.8%), because it carries the
+  bad B200 shape.
+- The latency kernel is also less accurate on B200 (ITL error 34% vs 25%).
+
+## Comparison with published results
+
+These use different datasets, GPUs and methods, so they show scale only; they are not a
+head-to-head benchmark. Our power MAPE is over the measured steady-state window, so it equals
+the energy error for that window.
+
+| Work | Method | GPUs | Metric | Their result | Ours (same metric) |
+|---|---|---|---|---|---|
+| WattGPU [8] | XGBoost on public specs, trained on measured power of 8 GPUs | V100, T4, A100, A30, L40S, L4, H100 NVL, H200 NVL | MdAPE, server, unseen GPU | 13.5% | 10.5% (H100 → B200), 26.2% (B200 → H100) |
+| WattGPU [8] | same | same | MdAPE, server, unseen LLM | 6.7% | 12.3% (H100), 24.0% (B200) |
+| WattGPU [8] | plain TDP baseline | same | MdAPE, server | 190.1% | 33.3% (H100), 19.4% (B200) |
+| WattGPU [8] | load-scaled TDP, best ρ | same | MdAPE, server | 26.0% | 19.9% / 29.0% (constant mean, H100 / B200) |
+| Wilkins et al. [3] | GMM power states trained on measured traces per config | 8×A100, 8×H100 | median energy error | < 5% for most configs | 12.3% (H100), 24.0% (B200), MdAPE |
+| ML.ENERGY [4] | measurement | H100, B200 | TDP overestimate | up to 4.1× | 1.36× (H100), 1.26× (B200), mean over saturated points |
+| Vidur-Energy [1] | MFU curve, hand-set constants | A100, H100 (simulated) | validation | none reported | 39.1% (H100), 44.1% (B200) with its constants |
+
+Reading this table:
+- On an unseen GPU, a TDP-scaled H100 fit is in WattGPU's range (10.5% vs 13.5% MdAPE), with
+  far less training data (11 points from one model and one GPU, against measured data from 8 GPUs and 42 LLMs).
+- On unseen models it is about 2× worse than WattGPU and Wilkins et al. Both learn from much
+  more measured data, and Wilkins et al. also use the measured timing, which BLIS has to simulate.
+- Our TDP baseline errors are smaller than the published ones because ML.ENERGY's points are
+  saturated steady states, where GPUs run close to TDP. WattGPU's and ML.ENERGY's worst cases
+  include low-load runs.
+- Vidur-Energy's published constants, used as is, are the least accurate option on both GPUs.
+
+The Wang 2026 *Energy Internet* paper (MFU-baseline comparison) could not be accessed (HTTP 403),
+so it is not included.
+
+## References
+
+1. Özcan et al., *Quantifying the Energy Consumption and Carbon Emissions of LLM Inference via Simulations*, arXiv:2507.11417, 2025.
+3. Wilkins, Kazhamiaka, Rajagopal, *From Servers to Sites: Compositional Power Trace Generation of LLM Inference*, arXiv:2603.18383, 2026 (Table: Llama-3.1-70B, A100, TP4/TP8).
+4. Chung et al., *The ML.ENERGY Benchmark*, NeurIPS 2025 D&B, arXiv:2505.06371.
+8. Fadel Argerich, Fürst, Patiño-Martínez, *WattGPU: Predicting Inference Power and Latency on Unseen GPUs and LLMs*, arXiv:2607.02391, 2026 (Table 3, server scenario).

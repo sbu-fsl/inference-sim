@@ -10,8 +10,10 @@ Reproduces the held-out power-model selection and experiments E2–E5 for the en
 
 ```bash
 go build -o blis main.go
-python3 experiments/energy/run.py gate          # ~30 s on 8 cores; embedded catalog and registry
-python3 experiments/energy/run.py experiments   # needs findings/blis-vllm-0.32/gate.json
+python3 experiments/energy/run.py gate --gpu h100   # ~30 s on 8 cores; embedded catalog and registry
+python3 experiments/energy/run.py gate --gpu b200   # also scores the H100 fit on B200 (transfer)
+python3 experiments/energy/run.py gate --gpu h100   # rerun so H100 also gets the B200 transfer
+python3 experiments/energy/run.py experiments       # needs findings/blis-vllm-0.32/h100/gate.json
 ```
 
 - **Ground truth:** the ML.ENERGY leaderboard (`lm-arena-chat`, H100, vLLM, BF16) at
@@ -23,7 +25,7 @@ python3 experiments/energy/run.py experiments   # needs findings/blis-vllm-0.32/
   - fits on Llama-3.1-8B only;
   - scores Qwen3-14B, Llama-3.1-70B (TP4) and Qwen3-30B-A3B as held-out;
   - applies the pre-declared gate;
-  - writes `findings/blis-vllm-0.32/gate.json` and `points.csv` (the CSV repeats measured values, so it is gitignored).
+  - writes `findings/blis-vllm-0.32/<gpu>/gate.json` and `points.csv` (the CSV repeats measured values, so it is gitignored).
 
   It also checks that its Python power model matches the Go meter
   (`go_python_crosscheck_max_rel_err`).
@@ -33,7 +35,7 @@ python3 experiments/energy/run.py experiments   # needs findings/blis-vllm-0.32/
   blis-latency-kernel v0.3.0). This base re-validates A and the baselines (study 2). Both
   are summarized in `findings.md`. The JSON outputs are gitignored and regenerate in about 30 s.
 - **`experiments`:** runs the winning model with its fitted constants and writes
-  `findings/blis-vllm-0.32/experiments.json`:
+  `findings/blis-vllm-0.32/h100/experiments.json`:
   - E2: workload shape;
   - E3: 1/2/4/8 instances at 20 req/s with PUE 1.2 and 400 gCO2/kWh;
   - E4: Llama-3.1-70B at TP 2/4/8.

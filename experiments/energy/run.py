@@ -27,7 +27,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 WORK = HERE / ".work"            # generated scenarios, workloads, traces (gitignored)
 DATA = HERE / ".data"            # downloaded ML.ENERGY files (gitignored)
-RESULTS = HERE / "findings" / "blis-vllm-0.32"  # this base; findings/kernel-v0.3.0 holds study 1
+FINDINGS = HERE / "findings" / "blis-vllm-0.32"  # this base; findings/kernel-v0.3.0 holds study 1
+RESULTS = FINDINGS / "h100"  # set per --gpu in main()
 
 # ML.ENERGY leaderboard data, pinned (github.com/ml-energy/leaderboard, public/data/models).
 LB_COMMIT = "2bdd0070186956688e1f842dc28077980fe64013"
@@ -47,14 +48,26 @@ MODELS = {
 }
 
 RES = ["sm", "hbm", "nvlink", "nic", "pcie", "copy_engine", "host"]
-H100 = {"tdp": 700.0, "peak_tflops": 989.5}  # NVIDIA datasheet; catalog hardware/h100.yaml
-# Zero-shot constants, fixed before any prediction (spec §4.3).
-ZERO_SHOT = {
-    "tdp": {"watts": 700.0},
-    "utilization": {"idle_w": 60.0, "max_w": 700.0, "mfu_sat": 0.45, "gamma": 0.7},
-    "resource_share": {"sm": 595.0, "hbm": 350.0, "nvlink": 350.0, "nic": 350.0,
-                       "pcie": 60.0, "copy_engine": 60.0, "host": 60.0},
+# Per-GPU facts: ML.ENERGY's gpu_model, BLIS catalog name, TDP (NVIDIA datasheets: H100 SXM
+# 700 W, B200 HGX 1000 W) and dense BF16 peak (catalog hardware/*.yaml TFlopsPeak).
+GPUS = {
+    "h100": {"lb": "H100", "catalog": "h100", "tdp": 700.0, "peak_tflops": 989.5},
+    "b200": {"lb": "B200", "catalog": "b200", "tdp": 1000.0, "peak_tflops": 2250.0},
 }
+GPU = GPUS["h100"]  # set per --gpu in main()
+
+
+def zero_shot(g):
+    """Zero-shot constants, fixed before any prediction (spec §4.3). Vidur-Energy publishes H100
+    only (60 W idle, 700 W max); other GPUs scale those by TDP, stated as an assumption."""
+    k = g["tdp"] / 700.0
+    return {"tdp": {"watts": g["tdp"]},
+            "utilization": {"idle_w": 60.0 * k, "max_w": g["tdp"], "mfu_sat": 0.45, "gamma": 0.7},
+            "resource_share": {"sm": 595.0 * k, "hbm": 350.0 * k, "nvlink": 350.0 * k, "nic": 350.0 * k,
+                               "pcie": 60.0 * k, "copy_engine": 60.0 * k, "host": 60.0 * k}}
+
+
+ZERO_SHOT = zero_shot(GPU)
 SEED = 42
 
 
@@ -78,13 +91,13 @@ def fetch():
 
 
 def points(data):
-    """Measured H100 TP-only configurations, one dict per point."""
+    """Measured TP-only configurations on GPU, one dict per point."""
     pts = []
     for name, d in data.items():
         model, role = MODELS[name]
         for c in d["configurations"]:
             par = c["parallelization"]
-            if c["gpu_model"] != "H100" or par["expert_parallel"] != 1 or par["data_parallel"] != 1:
+            if c["gpu_model"] != GPU["lb"] or par["expert_parallel"] != 1 or par["data_parallel"] != 1:
                 continue
             dist = c["output_length_distribution"]
             pts.append({
@@ -108,7 +121,7 @@ engine: {{kind: vllm, version: "0.32.0"}}
 model: {model}
 coefficients: [cost-model-primitives, cost-model-collectives, cost-model-host-overheads, cost-model-attention, cost-model-recurrent, cost-model-memory]
 cluster:
-  hardware: h100
+  hardware: {GPU["catalog"]}
   nodes: 1
   gpus_per_node: {gpus_per_node or tp}
 ---
@@ -176,7 +189,7 @@ def yaml_energy(model="resource_share", p=None, idle=60.0, pue=1.0, carbon=0.0, 
     elif model == "utilization":
         # The curve's floor (fitted P_idle) is an active-GPU power; between-step idle stays `idle`.
         body = (f"utilization: {{floor_w: {p['idle_w']}, max_w: {p['max_w']}, mfu_sat: {p['mfu_sat']}, "
-                f"gamma: {p['gamma']}, peak_tflops: {H100['peak_tflops']}, active_params_b: {active_b}}}")
+                f"gamma: {p['gamma']}, peak_tflops: {GPU['peak_tflops']}, active_params_b: {active_b}}}")
     else:
         body = f"tdp: {{watts: {p['watts']}}}"
     return f"model: {model}\nidle_w: {idle}\npue: {pue}\ncarbon_g_per_kwh: {carbon}\n{body}\n"
@@ -190,7 +203,7 @@ def p_tdp(step, prm, _):
 
 def p_util(step, prm, flops_tok_gpu):
     sec = step["dur"] / 1e6
-    mfu = flops_tok_gpu * step["tok"] / (H100["peak_tflops"] * 1e12 * sec) if sec > 0 else 0.0
+    mfu = flops_tok_gpu * step["tok"] / (GPU["peak_tflops"] * 1e12 * sec) if sec > 0 else 0.0
     x = min(1.0, mfu / prm["mfu_sat"])
     return prm["idle_w"] + (prm["max_w"] - prm["idle_w"]) * x ** prm["gamma"]
 
@@ -223,7 +236,7 @@ def avg_power(steps, fn, prm, ftg):
 
 
 def simulate_point(p, registry, input_len):
-    tag = f"gate/{p['model']}-tp{p['tp']}-b{p['max_num_seqs']}-in{input_len}"
+    tag = f"gate-{GPU['catalog']}/{p['model']}-tp{p['tp']}-b{p['max_num_seqs']}-in{input_len}"
     n = max(4 * p["max_num_seqs"], 1000)
     scen = scenario("pt", p["model"], p["tp"], p["max_num_seqs"])
     wl = workload(n, 1e6, const(input_len), empirical(p["bins"], p["counts"]))
@@ -309,7 +322,7 @@ def fit_util(cal):
             rows, ys = [], []
             for pt in cal:
                 t = sum(s["dur"] for s in pt["steps"])
-                f = sum(min(1.0, (pt["ftg"] * s["tok"] / (H100["peak_tflops"] * 1e12 * s["dur"] / 1e6)) / sat) ** gamma
+                f = sum(min(1.0, (pt["ftg"] * s["tok"] / (GPU["peak_tflops"] * 1e12 * s["dur"] / 1e6)) / sat) ** gamma
                         * s["dur"] for s in pt["steps"]) / t
                 rows.append([1 - f, f])
                 ys.append(pt["meas_w_per_gpu"])
@@ -351,6 +364,10 @@ def score(pts, model, prm):
         sub = [r for r in rows if r["model"] == m]
         rhos.append(spearman([r["sim_jpt"] for r in sub], [r["meas_jpt"] for r in sub]))
     return {"power_mape": mape([(r["sim_w"], r["meas_w"]) for r in rows]),
+            # The forms other papers report: median APE (WattGPU) and mean absolute error in W.
+            "power_mdape": 100 * statistics.median(abs(r["sim_w"] - r["meas_w"]) / r["meas_w"] for r in rows),
+            "power_mae_w": statistics.mean(abs(r["sim_w"] - r["meas_w"]) for r in rows),
+            "tdp_overestimate_x": statistics.mean(r["meas_w"] and GPU["tdp"] / r["meas_w"] for r in rows),
             "jpt_mape": mape([(r["sim_jpt"], r["meas_jpt"]) for r in rows]),
             "rank_rho": statistics.mean(rhos), "rows": rows}
 
@@ -419,6 +436,18 @@ def cmd_gate(args):
         sens[k] = {"minus20_pct": 100 * (mean_j(lo) / mean_j(base_jpt) - 1),
                    "plus20_pct": 100 * (mean_j(hi) / mean_j(base_jpt) - 1)}
     out["param_sensitivity"] = sens
+
+    # Cross-GPU transfer: the other GPU's calibrated model A, power levels scaled by TDP, scored
+    # on every point here (none of this GPU's data is fitted). The WattGPU-style unseen-GPU test.
+    out["transfer"] = {}
+    for src, g in GPUS.items():
+        f = FINDINGS / src / "gate.json"
+        if g is GPU or not f.exists():
+            continue
+        u = dict(json.loads(f.read_text())["fitted_params"]["utilization"])
+        k = GPU["tdp"] / g["tdp"]
+        u["idle_w"], u["max_w"] = u["idle_w"] * k, u["max_w"] * k
+        out["transfer"][f"from_{src}"] = {"params": u, "all_points": {k2: v2 for k2, v2 in score(main, "utilization", u).items()}}
 
     with open(RESULTS / "points.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -511,8 +540,12 @@ def cmd_experiments(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["gate", "experiments"])
+    ap.add_argument("--gpu", choices=sorted(GPUS), default="h100", help="ground-truth GPU (gate only)")
     ap.add_argument("--registry", default="", help="registry directory replacing the embedded one (optional)")
     args = ap.parse_args()
+    global GPU, ZERO_SHOT, RESULTS
+    GPU, RESULTS = GPUS[args.gpu], FINDINGS / args.gpu
+    ZERO_SHOT = zero_shot(GPU)
     {"gate": cmd_gate, "experiments": cmd_experiments}[args.command](args)
 
 
