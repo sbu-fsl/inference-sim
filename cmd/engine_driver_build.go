@@ -66,6 +66,7 @@ func engineDriverFactory(ref engineRef, horizon, seed int64, latency latencyMode
 	// (#1698): one store for each (model, root_dir).
 	storage := newTierStorage()
 	energyCfg := energySimConfig(tensorParallelism) // nil unless --energy-config
+	restore := kvRestoreFor(tensorParallelism)      // nil unless --kv-restore-config
 	// buildEngine builds one engine for the instance at index from its pool, placing it and setting
 	// its front end, and returns the driver configuration its host overheads need. For an external
 	// DP replica this builds the whole shared group once (at the replica's base index); the per-rank
@@ -111,6 +112,9 @@ func engineDriverFactory(ref engineRef, horizon, seed int64, latency latencyMode
 			return nil, sim.EngineDriverConfig{}, fmt.Errorf("scenario %q: %w", kernelScenario, err)
 		}
 		reportAssumptions(eng)
+		if err := applyKVRestore(eng, restore); err != nil {
+			return nil, sim.EngineDriverConfig{}, fmt.Errorf("scenario %q: engine %s: %w", kernelScenario, version, err)
+		}
 		if iv := serverSeriesIntervalUs(); iv > 0 {
 			// --server-series-interval-s: the engine bins its own vllm:* series on the simulation
 			// clock (the driver's ServerSeriesSpan and ServerSeriesBlock queries read it). An
