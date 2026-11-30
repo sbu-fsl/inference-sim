@@ -185,7 +185,10 @@ func (cs *ClusterSimulator) Schedule(at int64, priority int, daemon bool, fn fun
 		cs.daemonQueued++
 	}
 	cs.schedule(ev, &cs.routerSender)
-	return func() { ev.cancelled = true }
+	// A cancelled event stays in the queue until its time, which can be the end of a long run (a
+	// client deadline hours out), so cancelling drops the closure: it holds the request, its prompt
+	// and its router flight (inference-sim#2201).
+	return func() { ev.cancelled, ev.fn = true, nil }
 }
 
 // SetGateway installs the gateway. It must be called before Run.
@@ -261,6 +264,11 @@ func (cs *ClusterSimulator) Abort(err error) {
 
 // Evict implements GatewayHost. A disaggregated request is evicted at the stage it is in.
 func (cs *ClusterSimulator) Evict(req *sim.Request) bool {
+	if parent := cs.parentRequests[req.ID]; parent != nil && parent.gatewayDone {
+		// It has ended: nothing to evict. (From the next event on, its record holds a copy of req
+		// (releaseParentTokens), so the identity check below would no longer match it.)
+		return false
+	}
 	if parent := cs.parentRequests[req.ID]; parent != nil && parent.OriginalRequest == req {
 		if !cs.evictParent(parent) {
 			return false
@@ -303,7 +311,7 @@ func (cs *ClusterSimulator) evictParent(parent *ParentRequest) bool {
 		if inst == nil || !inst.EvictRequest(prefill, cs.clock) {
 			return false // not yet in its prefill engine's queue
 		}
-		delete(cs.pendingPrefillCompletions, parent.PrefillSubReqID)
+		cs.clearPendingPrefill(parent.PrefillSubReqID)
 		cs.releaseInFlight(prefill.AssignedInstance)
 	case parent.DecodeWaiting != nil:
 		// Waiting for decode KV: the decode engine holds the handoff and has not started its pull
@@ -337,7 +345,7 @@ func (cs *ClusterSimulator) evictParent(parent *ParentRequest) bool {
 		if inst == nil || !inst.EvictRequest(decode, cs.clock) {
 			return false
 		}
-		delete(cs.pendingDecodeCompletions, parent.DecodeSubReqID)
+		cs.clearPendingDecode(parent.DecodeSubReqID)
 		cs.releaseInFlight(string(parent.DecodeInstanceID))
 		cs.pdEvictedAfterPrefill++
 	}
@@ -352,13 +360,27 @@ func (cs *ClusterSimulator) releaseInFlight(id string) {
 	}
 }
 
+// addInstance appends inst to the cluster's instances and to the index by ID.
+func (cs *ClusterSimulator) addInstance(inst *InstanceSimulator) {
+	cs.instances = append(cs.instances, inst)
+	if cs.byID == nil {
+		cs.byID = make(map[InstanceID]*InstanceSimulator, cap(cs.instances))
+	}
+	cs.byID[inst.ID()] = inst
+}
+
+// instanceByID returns the instance with the given ID, or nil. It is a map lookup, not a scan of
+// the instances (DEV-5): a routing event costs the same at 1 and at 1000 instances. The index is
+// rebuilt when the instances slice no longer matches it, which only a test that replaces the
+// slice does.
 func (cs *ClusterSimulator) instanceByID(id InstanceID) *InstanceSimulator {
-	for _, inst := range cs.instances {
-		if inst.ID() == id {
-			return inst
+	if len(cs.byID) != len(cs.instances) {
+		cs.byID = make(map[InstanceID]*InstanceSimulator, len(cs.instances))
+		for _, inst := range cs.instances {
+			cs.byID[inst.ID()] = inst
 		}
 	}
-	return nil
+	return cs.byID[id]
 }
 
 // dispatchDisaggregated starts a disaggregated request: the prefill runs on p.Prefill, then its
@@ -406,7 +428,8 @@ func (cs *ClusterSimulator) dispatchDisaggregated(req *sim.Request, p Placement)
 		prefillSubReq.MaxOutputLen = 1
 	}
 	parent.PrefillSubReq = prefillSubReq
-	cs.pendingPrefillCompletions[prefillSubReq.ID] = parent.ID
+	cs.setPendingPrefill(prefillSubReq.ID, parent.ID)
+	cs.advanceRequest(req, sim.LifecyclePrefillQueued)
 	cs.schedule(&PrefillRoutingEvent{time: cs.clock, request: prefillSubReq, parentReq: parent}, &cs.routerSender)
 	cs.gateway.OnDispatched(req, cs.clock)
 }
@@ -438,6 +461,28 @@ func (cs *ClusterSimulator) parentDone(parent *ParentRequest, at int64, outcome 
 		parent.OriginalRequest.GeneratedTokens = parent.DecodeSubReq.GeneratedTokens
 	}
 	cs.gateway.OnDone(parent.OriginalRequest, at, outcome)
+	cs.finishedParents = append(cs.finishedParents, parent)
+}
+
+// releaseParentTokens drops the prompt tokens of the parents that ended in the last event, so the
+// run-long parentRequests map does not keep served prompts alive; the end-of-run P/D metrics need
+// only the prompt's length (promptTokens). It runs between events, since the event that ended a
+// parent may still read them (the session follow-up does). The sub-requests are the cluster's own
+// (their InputTokens alias the client's) and are cleared in place; the original is the client's,
+// so the parent keeps a copy of it without them.
+func (cs *ClusterSimulator) releaseParentTokens() {
+	for _, p := range cs.finishedParents {
+		orig := *p.OriginalRequest
+		orig.InputTokens = nil
+		p.OriginalRequest = &orig
+		for _, r := range []*sim.Request{p.PrefillSubReq, p.DecodeSubReq, p.DecodeWaiting} {
+			if r != nil {
+				r.InputTokens = nil
+			}
+		}
+	}
+	clear(cs.finishedParents)
+	cs.finishedParents = cs.finishedParents[:0]
 }
 
 func (cs *ClusterSimulator) recordRouting(req *sim.Request, p Placement) {

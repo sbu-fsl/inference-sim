@@ -1,6 +1,6 @@
 kind: Scenario
 name: muse-h200-ib-tep8-dspark
-engine_version: "0.32.0"
+engine: {kind: vllm}
 model: muse-spark-open-816b-a42b-nvfp4
 acceptance:
   value:
@@ -28,7 +28,4 @@ pools:
       gpu_memory_utilization: 0.9
       async_scheduling: true
       moe_backend: marlin
-      speculative:
-        method: dspark
-        num_spec_tokens: 7
-        draft_model: muse-spark-open-dspark
+      speculative_config: {method: dspark, num_speculative_tokens: 7, model: muse-spark-open-dspark}

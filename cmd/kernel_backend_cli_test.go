@@ -3,22 +3,22 @@ package cmd
 import (
 	"bytes"
 	"fmt"
-	"github.com/inference-sim/blis-substrate/contracts/spec/result"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/result"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/inference-sim/blis-substrate/contracts/kernel"
-	"github.com/inference-sim/blis-substrate/contracts/spec/deployment"
-	"github.com/inference-sim/blis-vllm/compat/build"
-	"github.com/inference-sim/blis-vllm/compat/kernelmodel"
+	"github.com/inference-sim/inference-sim/engines/vllm/core/build"
+	"github.com/inference-sim/inference-sim/engines/vllm/core/kernelmodel"
 	"github.com/inference-sim/inference-sim/sim"
 	"github.com/inference-sim/inference-sim/sim/cluster"
 	"github.com/inference-sim/inference-sim/sim/workload"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/deployment"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"pgregory.net/rapid"
@@ -44,7 +44,7 @@ const kernelLegEnv = "BLIS_KERNEL_LEG"
 
 // kernelRepos is the three artifact roots a kernel scenario resolves against: the cost model's
 // generated fixtures (testdata/kernel/aisimulate) and the catalog and registry of the pinned
-// blis-substrate.
+// the substrate.
 func kernelRepos(t *testing.T) (scenarios, catalog, registry string) {
 	t.Helper()
 	return testScenariosDir(t), testCatalogDir(), testRegistryDir()
@@ -288,6 +288,13 @@ func TestKernelCLILeg(t *testing.T) {
 	if raw == "" {
 		t.Skip("re-exec target only; driven by runKernelCLI")
 	}
+	installTransferLog()
+	// A replication the driver starts is this same leg, handed the replication's command line.
+	replicationCommand = func(args []string) (*exec.Cmd, error) {
+		c := exec.Command(os.Args[0], "-test.run=^TestKernelCLILeg$")
+		c.Env = append(os.Environ(), kernelCLIArgsEnv+"="+strings.Join(args, "\x1f"))
+		return c, nil
+	}
 	rootCmd.SetArgs(strings.Split(raw, "\x1f"))
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
@@ -303,6 +310,12 @@ func runKernelCLI(t *testing.T, args ...string) (stdout, stderr string, err erro
 	full := append(args,
 		"--catalog", catalog, "--registry", registry, "--defaults-filepath", "../defaults.yaml")
 	if !slices.Contains(args, "--scenarios") {
+		// A run that offloads to a storage tier (or replays a trace that did) prices the tier from
+		// registry entries, which the scenario lists as the set cost-model-offload-tiers: the
+		// fixtures do not, so the scenario is run from a copy that does.
+		if i := slices.Index(args, "--scenario"); i >= 0 && i+1 < len(args) {
+			scenarios = scenarioWithOffloadSet(t, scenarios, args[i+1])
+		}
 		full = append(full, "--scenarios", scenarios)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestKernelCLILeg$")
@@ -399,7 +412,7 @@ func TestRunCmd_KernelBackend_Disaggregated(t *testing.T) {
 			args: append([]string{"run", "--num-instances", "4", "--prefill-instances", "3", "--decode-instances", "1"}, pd...)},
 		{name: "more prefill instances than the pool holds",
 			args:    append([]string{"run", "--num-instances", "5", "--prefill-instances", "4", "--decode-instances", "1"}, pd...),
-			wantErr: "prefill pool holds 3 rank(s)"},
+			wantErr: "prefill pool holds 3 data-parallel group(s)"},
 		{name: "a per-role flag restating the scenario",
 			args:    append([]string{"run", "--num-instances", "4", "--prefill-instances", "3", "--decode-instances", "1", "--prefill-tp", "4"}, pd...),
 			wantErr: "unknown flag: --prefill-tp"},
@@ -410,7 +423,7 @@ func TestRunCmd_KernelBackend_Disaggregated(t *testing.T) {
 		{name: "more colocated instances than the pool holds",
 			args: []string{"run", "--scenario", "llama-3.1-70b-instruct-h200-fp8-vllm-tp4.yaml", "--num-instances", "3",
 				"--num-requests", "4", "--rate", "2"},
-			wantErr: "colocated pool holds 2 rank(s)"},
+			wantErr: "colocated pool holds 2 data-parallel group(s)"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stdout, stderr, err := runKernelCLI(t, tt.args...)
@@ -455,32 +468,38 @@ func TestRankInPool_IsABijectionOntoEachPoolsRanks(t *testing.T) {
 	})
 }
 
-// writeKernelOffloadConfig writes a --kv-offload-config whose one secondary tier is the named
-// catalog device, with a CPU tier small enough that the secondary tier is exercised.
-func writeKernelOffloadConfig(t *testing.T, tierExtra string) string {
+// scenarioWithOffloadSet returns a directory holding the scenario of dir with the registry set
+// cost-model-offload-tiers added to its coefficients: a storage tier's read rate, write rate and
+// base latency are registry entries, so a run that offloads to a tier needs the set.
+func scenarioWithOffloadSet(t *testing.T, dir, scenario string) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "offload.yaml")
-	body := "kv_offload:\n" +
-		"  cpu_bytes_to_use: 4294967296\n" +
-		"  secondary_tiers:\n" +
-		"    - type: fs\n" +
-		"      root_dir: /mnt/kv\n" +
-		"      direct_io: true\n" +
-		"      device_class: nvme_gen4\n" + tierExtra
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+	out, err := scenarioDirWithOffloadSet(dir, scenario)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return path
+	return out
 }
 
-// writeOffloadYAML writes body as a --kv-offload-config file and returns its path.
-func writeOffloadYAML(t *testing.T, body string) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "offload.yaml")
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
+// scenarioDirWithOffloadSet is scenarioWithOffloadSet for a caller with no *testing.T (the CLI
+// legs): it writes the scenario with the set into a fresh temporary directory.
+func scenarioDirWithOffloadSet(dir, scenario string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, scenario))
+	if err != nil {
+		return "", err
 	}
-	return path
+	body := string(raw)
+	if !strings.Contains(body, "cost-model-offload-tiers") {
+		re := regexp.MustCompile(`(?m)^(coefficients: \[[^\]]*)\]`)
+		if !re.MatchString(body) {
+			return "", fmt.Errorf("%s: no coefficients list to add the offload set to", scenario)
+		}
+		body = re.ReplaceAllString(body, "${1}, cost-model-offload-tiers]")
+	}
+	out, err := os.MkdirTemp("", "offload-scenario-")
+	if err != nil {
+		return "", err
+	}
+	return out, os.WriteFile(filepath.Join(out, scenario), []byte(body), 0o644)
 }
 
 func readFile(t *testing.T, path string) string {
@@ -492,17 +511,18 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
-// KV offload on the kernel: a tier named by its catalog device is priced by the kernel, a run
-// with it completes and its trace replays byte-identically, and a tier stating its own physics
-// -- or a legacy-tier flag restating the kernel's price -- is refused.
+// KV offload on the kernel: a run whose scenario states a CPU tier completes, its trace replays
+// byte-identically, and an eviction policy the offload cache does not simulate is refused at
+// config time, never by a panic.
 func TestRunCmd_KernelBackend_KVOffload(t *testing.T) {
 	const scenario = "llama-3.1-70b-instruct-h200-fp8-vllm-tp4.yaml"
-	common := []string{"--scenario", scenario, "--seed", "4", "--horizon", "600000000"}
+	block := "offload:\n  connector: OffloadingConnector\n  spec: CPUOffloadingSpec\n  tiers:\n    - tier: cpu_dram\n      bytes: 4294967296\n"
+	scenarios := writeOffloadScenario(t, testScenarios, scenario, "", block)
+	common := []string{"--scenarios", scenarios, "--scenario", scenario, "--seed", "4", "--horizon", "600000000"}
 	base := append([]string{"--num-requests", "30", "--rate", "10"}, common...)
 
 	prefix := filepath.Join(t.TempDir(), "trace")
-	runOut, stderr, err := runKernelCLI(t, append([]string{"run", "--kv-offload-config",
-		writeKernelOffloadConfig(t, ""), "--trace-output", prefix}, base...)...)
+	runOut, stderr, err := runKernelCLI(t, append([]string{"run", "--trace-output", prefix}, base...)...)
 	if err != nil {
 		t.Fatalf("offload run: %v\n%s", err, stderr)
 	}
@@ -518,43 +538,15 @@ func TestRunCmd_KernelBackend_KVOffload(t *testing.T) {
 		t.Errorf("the offload run's replay differs from the run\n--- run\n%s\n--- replay\n%s", runOut, repOut)
 	}
 
-	legacy, stderr, err := runKernelCLI(t, append([]string{"run", "--kv-cpu-blocks", "2000"}, base...)...)
-	if err != nil || !completedIs(legacy, 30) {
-		t.Errorf("legacy CPU tier run: %v\n%s\n%s", err, legacy, stderr)
+	// The offload cache simulates LRU only: arc is refused at config time, never a panic.
+	arc := writeOffloadScenario(t, testScenarios, scenario, "", strings.Replace(block, "  tiers:\n", "  eviction_policy: arc\n  tiers:\n", 1))
+	_, stderr, err = runKernelCLI(t, "run", "--num-requests", "30", "--rate", "10",
+		"--scenarios", arc, "--scenario", scenario, "--seed", "4", "--horizon", "600000000")
+	if err == nil || !strings.Contains(stderr, `eviction_policy \"arc\" is not simulated`) {
+		t.Errorf("an arc eviction policy: want a refusal naming it, got err=%v\n%s", err, lastLines(stderr, 3))
 	}
-
-	for _, tt := range []struct {
-		name, want string
-		args       []string
-	}{
-		{"a tier stating its own bandwidth", "states read_bandwidth",
-			[]string{"run", "--kv-offload-config", writeKernelOffloadConfig(t, "      read_bandwidth: 7000.0\n")}},
-		{"a legacy-tier bandwidth flag", "unknown flag: --kv-transfer-bandwidth",
-			[]string{"run", "--kv-cpu-blocks", "2000", "--kv-transfer-bandwidth", "5"}},
-		{"a tier naming an unknown device", `device_class=\"floppy\" is not defined`,
-			[]string{"run", "--kv-offload-config", writeOffloadYAML(t, strings.Replace(
-				readFile(t, writeKernelOffloadConfig(t, "")), "device_class: nvme_gen4", "device_class: floppy", 1))}},
-		{"a tier naming an empty device", `device_class=\"\" is not defined`,
-			[]string{"run", "--kv-offload-config", writeOffloadYAML(t, strings.Replace(
-				readFile(t, writeKernelOffloadConfig(t, "")), "device_class: nvme_gen4", `device_class: ""`, 1))}},
-		// A catalog device states O_DIRECT rates only; buffered I/O is not priced as them.
-		{"a buffered-I/O tier", "uses buffered I/O (direct_io: false)",
-			[]string{"run", "--kv-offload-config", writeOffloadYAML(t, strings.Replace(
-				readFile(t, writeKernelOffloadConfig(t, "")), "direct_io: true", "direct_io: false", 1))}},
-		// The offload cache simulates LRU only: arc is refused at config time, never a panic.
-		{"an arc eviction policy", `eviction_policy \"arc\" is not simulated`,
-			[]string{"run", "--kv-offload-config", writeOffloadYAML(t, strings.Replace(
-				readFile(t, writeKernelOffloadConfig(t, "")), "kv_offload:\n", "kv_offload:\n  eviction_policy: arc\n", 1))}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			_, stderr, err := runKernelCLI(t, append(tt.args, base...)...)
-			if err == nil || !strings.Contains(stderr, tt.want) {
-				t.Errorf("want a refusal naming %q, got err=%v\n%s", tt.want, err, stderr)
-			}
-			if strings.Contains(stderr, "panic:") {
-				t.Errorf("refused by a panic rather than an error:\n%s", lastLines(stderr, 10))
-			}
-		})
+	if strings.Contains(stderr, "panic:") {
+		t.Errorf("refused by a panic rather than an error:\n%s", lastLines(stderr, 10))
 	}
 }
 
@@ -566,30 +558,27 @@ func isWholeTicksRoundedUp(ticks, ns int64) bool {
 	return ticks >= 1 && ticks*1000 >= ns && (ticks == 1 || (ticks-1)*1000 < ns)
 }
 
-// The offload prices are the kernel's: the attached tier pricer and the legacy per-block
-// charge are TierTime in whole ticks rounded up (isWholeTicksRoundedUp), and moving more bytes
-// never costs less.
+// The offload prices are the kernel's: the attached tier pricer is TierTime in whole ticks
+// rounded up (isWholeTicksRoundedUp), and moving more bytes never costs less.
 func TestApplyKernelOffloadPricing_IsTheKernelsTierTime(t *testing.T) {
 	scenarios, catalog, registry := kernelRepos(t)
-	saved := []any{kernelOpened, kvCPUBlocks, blockSizeTokens}
+	saved := []any{kernelOpened, blockSizeTokens}
 	defer func() {
 		kernelOpened, _ = saved[0].(*kernelmodel.Model)
-		kvCPUBlocks, blockSizeTokens = saved[1].(int64), saved[2].(int64)
+		blockSizeTokens = saved[1].(int64)
 	}()
-	m, err := kernelmodel.Open("gpt-oss-120b-h200-fp4-vllm-tp4.yaml",
-		reposOf(scenarios, catalog, registry))
+	const pricedScenario = "gpt-oss-120b-h200-fp4-vllm-tp4.yaml"
+	m, err := kernelmodel.Open(pricedScenario,
+		reposOf(scenarioWithOffloadSet(t, scenarios, pricedScenario), catalog, registry))
 	if err != nil {
 		t.Fatal(err)
 	}
-	kernelOpened, kvCPUBlocks, blockSizeTokens = m, 100, 16
+	kernelOpened, blockSizeTokens = m, 16
 	cfg := kvOffloadConfig{Enabled: true, Tiers: []kvOffloadTier{{DeviceClass: "nvme_gen4", DirectIO: true}}}
-	legacy := applyKernelOffloadPricing(&cfg)
+	applyKernelOffloadPricing(&cfg)
 
 	ns := func(tier string, dir kernel.Direction, bytes int64, q int) int64 {
 		return m.Kernel().TierTime(tier, dir, bytes, q).Nanoseconds()
-	}
-	if d := ns("cpu_dram", kernel.DirectionFromTier, m.Kernel().SequenceVariableBytes(16), 1); !isWholeTicksRoundedUp(legacy, d) {
-		t.Errorf("legacy per-block charge %d ticks is not the kernel's %d ns reload in whole ticks rounded up", legacy, d)
 	}
 	price := cfg.Tiers[0].ServiceTime
 	if price == nil {
@@ -701,7 +690,7 @@ func e2eMean(t *testing.T, stdout string) float64 {
 
 // Speculation comes from the scenario: a scenario that drafts tokens needs an acceptance (a
 // property of the workload, not the deployment) and, with no layer stating one -- the vendored
-// registry has no acceptance profiles -- is refused naming the scenario's draft (#1939); with it, accepting more of each draft never makes requests slower -- every step
+// registry has no acceptance profiles -- is refused naming the scenario's draft; with it, accepting more of each draft never makes requests slower -- every step
 // pays the same verify width and advances further.
 func TestRunCmd_KernelBackend_SpeculationFromTheScenario(t *testing.T) {
 	base := []string{"run", "--scenarios", pdScenarios, "--scenario", "glm-5-h200-tp8-mtp3.yaml",
@@ -773,19 +762,17 @@ func TestRunCmd_KernelBackend_DisaggregatedRefusals(t *testing.T) {
 		name, want string
 		args       []string
 	}{
-		{"a disaggregated scenario run without a P/D topology", "needs a P/D topology",
-			pd(plain)},
+		// --num-instances alone is no topology: the counts must name both roles.
+		{"a disaggregated scenario run with only --num-instances", "needs a P/D topology",
+			pd(plain, "--num-instances", "4")},
 		{"a pool stating no max_model_len", "states no engine.max_model_len",
-			pd(writeScenarioVariant(t, "      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n  - role: decode",
-				"      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n  - role: decode"), topology...)},
-		{"pools drafting differently", "one speculative configuration applies to the run",
-			pd(writeScenarioVariant(t, "      gpu_memory_utilization: 0.9\n\npd_transfer",
-				"      gpu_memory_utilization: 0.9\n      speculative:\n        method: mtp\n        num_spec_tokens: 2\n\npd_transfer"), topology...)},
+			pd(writeScenarioVariant(t, "      max_model_len: 32768\n      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n  - role: decode",
+				"      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n  - role: decode"), topology...)},
 		// The decode pool caching bf16 behind an fp8 prefill pool: the handoff would move pages
 		// the decode engine does not hold.
 		{"pools caching KV in different formats", "caches KV as cache_dtype",
-			pd(writeScenarioVariant(t, "      cache_dtype: fp8\n      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n\npd_transfer",
-				"      cache_dtype: auto\n      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n\npd_transfer"), topology...)},
+			pd(writeScenarioVariant(t, "      kv_cache_dtype: fp8\n      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n\npd_transfer",
+				"      kv_cache_dtype: auto\n      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n\npd_transfer"), topology...)},
 		{"pools with no fabric between them", "cluster.fabric",
 			pd(writeScenarioVariant(t, "  fabric: ib-400g\n", ""), topology...)},
 		{"a per-role MoE comm flag", "unknown flag: --decode-moe-comm-backend",
@@ -793,19 +780,12 @@ func TestRunCmd_KernelBackend_DisaggregatedRefusals(t *testing.T) {
 		// The scenario's offload block is read (#1910); a field the offload model does not
 		// implement is refused by name rather than dropped.
 		{"a scenario offload block with a prefetch depth", "offload.prefetch_depth",
-			pd(writeScenarioVariant(t, "pd_transfer:", "offload:\n  prefetch_depth: 2\n  tiers:\n    - tier: cpu_dram\n      bytes: 107374182400\npd_transfer:"), topology...)},
-		// qwen3.5's linear-attention layers carry recurrent state, which the v0.32.0 engine maps
-		// to no KV cache spec, so it refuses the model.
-		{"a model with recurrent state", "recurrent state is not mapped to a KV cache spec",
-			pd(writeScenarioVariant(t, "model: glm-5\n", "model: qwen3.5-397b-a17b\n"), topology...)},
-		{"more decode instances than the pool holds", "decode pool holds 1 rank(s)",
+			pd(writeScenarioVariant(t, "cost-model-fabric]", "cost-model-fabric, cost-model-offload-tiers]", "pd_transfer:", "offload:\n  prefetch_depth: 2\n  tiers:\n    - tier: cpu_dram\n      bytes: 107374182400\npd_transfer:"), topology...)},
+		{"more decode instances than the pool holds", "decode pool holds 1 data-parallel group(s)",
 			pd(plain, "--num-instances", "5", "--prefill-instances", "3", "--decode-instances", "2")},
 		{"pools paging in different block sizes", "a P/D handoff moves whole blocks",
-			pd(writeScenarioVariant(t, "      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n\npd_transfer",
-				"      block_size: 128\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n\npd_transfer"), topology...)},
-		{"pools at different dp", "their dp must match",
-			pd(writeScenarioVariant(t, "  - role: decode\n    nodes: 1\n    parallel:\n      tp: 8\n      pp: 1\n      dp: 1\n      enable_expert_parallel: false",
-				"  - role: decode\n    nodes: 1\n    parallel:\n      tp: 4\n      pp: 1\n      dp: 2\n      enable_expert_parallel: true"), topology...)},
+			pd(writeScenarioVariant(t, "      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n\npd_transfer",
+				"      block_size: 128\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n\npd_transfer"), topology...)},
 		{"shared prefill-decode instances", "--prefill-decode-instances and --encode-instances are not supported",
 			pd(plain, "--num-instances", "5", "--prefill-instances", "3", "--decode-instances", "1", "--prefill-decode-instances", "1")},
 		{"encode instances", "--prefill-decode-instances and --encode-instances are not supported",
@@ -824,6 +804,54 @@ func TestRunCmd_KernelBackend_DisaggregatedRefusals(t *testing.T) {
 	if out, stderr, err := runKernelCLI(t, pd(plain, topology...)...); err != nil ||
 		!completedIs(out, 6) {
 		t.Errorf("a topology exactly filling the pools was not served: %v\n%s", err, lastLines(stderr, 3))
+	}
+	// qwen3.5's linear-attention layers carry recurrent state, which the engine maps to a Mamba
+	// cache spec. The P/D decode engine's recompute of the last prompt token is modelled
+	// (inference-sim#2322), so the same topology serves a recurrent model.
+	recurrent := writeScenarioVariant(t, "model: glm-5\n", "model: qwen3.5-397b-a17b\n")
+	if out, stderr, err := runKernelCLI(t, pd(recurrent, topology...)...); err != nil ||
+		!completedIs(out, 6) {
+		t.Errorf("a P/D run of a recurrent model was not served: %v\n%s", err, lastLines(stderr, 3))
+	}
+}
+
+// The scenario's pools state the P/D topology: a disaggregated scenario run with no topology flag
+// takes the instances each pool holds, and serves exactly as the same run with the counts stated
+// (inference-sim#2126). A flag keeps the command line's word.
+func TestRunCmd_KernelBackend_PDTopologyIsTakenFromThePools(t *testing.T) {
+	plain := writeScenarioVariant(t)
+	args := func(extra ...string) []string {
+		return append([]string{"run", "--scenarios", plain, "--scenario", "variant.yaml",
+			"--num-requests", "6", "--rate", "3"}, extra...)
+	}
+	fromPools, stderr, err := runKernelCLI(t, args()...)
+	if err != nil || !completedIs(fromPools, 6) {
+		t.Fatalf("no topology flag: %v\n%s", err, lastLines(stderr, 3))
+	}
+	if !strings.Contains(stderr, "P/D topology taken from the scenario's pools: 3 prefill and 1 decode") {
+		t.Errorf("the run did not say it took the topology from the pools:\n%s", lastLines(stderr, 6))
+	}
+	stated, stderr, err := runKernelCLI(t, args("--num-instances", "4", "--prefill-instances", "3", "--decode-instances", "1")...)
+	if err != nil || !completedIs(stated, 6) {
+		t.Fatalf("stated topology: %v\n%s", err, lastLines(stderr, 3))
+	}
+	if a, b := e2eMean(t, fromPools), e2eMean(t, stated); a != b {
+		t.Errorf("the pools' topology gave mean E2E %v ms, the same counts stated gave %v ms", a, b)
+	}
+	// A replay of that run states no topology either, and takes the same pools'.
+	prefix := filepath.Join(t.TempDir(), "trace")
+	if _, stderr, err := runKernelCLI(t, args("--trace-output", prefix, "--seed", "9")...); err != nil {
+		t.Fatalf("run with a trace: %v\n%s", err, lastLines(stderr, 3))
+	}
+	rep, stderr, err := runKernelCLI(t, "replay", "--trace-header", prefix+".yaml", "--trace-data", prefix+".csv",
+		"--scenarios", plain, "--scenario", "variant.yaml", "--seed", "9")
+	if err != nil || !completedIs(rep, 6) {
+		t.Errorf("replay with no topology flag: %v\n%s", err, lastLines(stderr, 3))
+	}
+	// A smaller topology stated on the command line is the command line's.
+	smaller, stderr, err := runKernelCLI(t, args("--num-instances", "2", "--prefill-instances", "1", "--decode-instances", "1")...)
+	if err != nil || !completedIs(smaller, 6) || strings.Contains(stderr, "taken from the scenario's pools") {
+		t.Errorf("a stated topology was replaced by the pools': %v\n%s", err, lastLines(stderr, 3))
 	}
 }
 
@@ -860,10 +888,10 @@ func TestReplayCmd_KernelBackend_ReproducesADisaggregatedRun(t *testing.T) {
 // steps a request takes, never how many tokens it emits), and accepting more of each draft
 // never lengthens mean E2E.
 func TestRunCmd_KernelBackend_DisaggregatedSpeculation(t *testing.T) {
-	const draft = "      gpu_memory_utilization: 0.9\n      speculative:\n        method: mtp\n        num_spec_tokens: 3\n"
+	const draft = "      compilation_config: {cudagraph_mode: PIECEWISE}\n      speculative_config: {method: mtp, num_speculative_tokens: 3}\n"
 	dir := writeScenarioVariant(t,
-		"      gpu_memory_utilization: 0.9\n  - role: decode", draft+"  - role: decode",
-		"      gpu_memory_utilization: 0.9\n\npd_transfer", draft+"\npd_transfer")
+		"      compilation_config: {cudagraph_mode: PIECEWISE}\n  - role: decode", draft+"  - role: decode",
+		"      compilation_config: {cudagraph_mode: PIECEWISE}\n\npd_transfer", draft+"\npd_transfer")
 	common := []string{"--scenarios", dir, "--scenario", "variant.yaml",
 		"--num-instances", "4", "--prefill-instances", "3", "--decode-instances", "1", "--seed", "4",
 		"--horizon", "600000000"}
@@ -907,17 +935,60 @@ func TestRunCmd_KernelBackend_DisaggregatedSpeculation(t *testing.T) {
 	}
 }
 
+// Each pool is priced from its OWN offload description: a decode pool's tier of another size is the
+// decode pool's, an inert decode config leaves the decode pool with no tier, and neither is the
+// prefill pool's. A decode pool given the prefill pool's description fails each assertion.
+func TestKernelPools_ApplyOffload_EachPoolFromItsOwnDescription(t *testing.T) {
+	_, catalog, registry := kernelRepos(t)
+	dir := writeScenarioVariant(t, "cost-model-fabric]", "cost-model-fabric, cost-model-offload-tiers]", "pd_transfer", "pd_transfer")
+	repos := reposOf(dir, catalog, registry)
+	pools := &kernelPools{connector: "MultiConnector", decodeConnector: "MultiConnector"}
+	for _, c := range []struct {
+		role deployment.Role
+		dst  **kernelmodel.Model
+	}{{deployment.RolePrefill, &pools.prefill}, {deployment.RoleDecode, &pools.decode}} {
+		m, err := kernelmodel.OpenRole("variant.yaml", repos, c.role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		*c.dst = m
+	}
+	saved := blockSizeTokens
+	defer func() { blockSizeTokens = saved }()
+	blockSizeTokens = 64
+
+	tier := func(cpu int64) kvOffloadConfig {
+		return kvOffloadConfig{Enabled: true, CPUBytesToUse: cpu, PerBlockBytes: 1,
+			Tiers: []kvOffloadTier{{DeviceClass: "nvme_gen4", DirectIO: true}}}
+	}
+	var pre, dec poolOverrides
+	pools.applyOffload(tier(1<<32), tier(1<<31), &pre, &dec)
+	if pre.KVOffload == nil || dec.KVOffload == nil ||
+		pre.KVOffload.CPUBytesToUse != 1<<32 || dec.KVOffload.CPUBytesToUse != 1<<31 {
+		t.Fatalf("CPU tier bytes prefill %v decode %v, want each pool's own %d and %d", pre.KVOffload, dec.KVOffload, int64(1)<<32, int64(1)<<31)
+	}
+
+	pre, dec = poolOverrides{}, poolOverrides{}
+	pools.applyOffload(tier(1<<32), kvOffloadConfig{}, &pre, &dec)
+	if pre.KVOffload == nil || !pre.KVOffload.IsEnabled() {
+		t.Errorf("prefill pool %+v, want its tier", pre.KVOffload)
+	}
+	if dec.KVOffload == nil || dec.KVOffload.IsEnabled() || len(dec.KVOffload.Tiers) != 0 {
+		t.Errorf("decode pool %+v, want the inert description (an override that is nil would inherit the run's)", dec.KVOffload)
+	}
+}
+
 // Each pool of a disaggregated run sizes and prices the run's one offload description by its
 // own kernel. The fixture's decode pool caches in bf16 and its prefill pool in fp8, so their
 // blocks hold different bytes, and a pool priced by the other's kernel cannot pass:
 //
-//   - per-block bytes, every tier's service time and the legacy reload charge are each the
-//     pool's own kernel's answer;
+//   - per-block bytes and every tier's service time are each the pool's own kernel's answer;
 //   - the run's description is not mutated, and the pools share no tier slice.
 func TestKernelPools_ApplyOffload_EachPoolByItsOwnKernel(t *testing.T) {
 	_, catalog, registry := kernelRepos(t)
-	dir := writeScenarioVariant(t, "      cache_dtype: fp8\n      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n\npd_transfer",
-		"      cache_dtype: auto\n      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n\npd_transfer")
+	dir := writeScenarioVariant(t, "cost-model-fabric]", "cost-model-fabric, cost-model-offload-tiers]",
+		"      kv_cache_dtype: fp8\n      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n\npd_transfer",
+		"      kv_cache_dtype: auto\n      block_size: 64\n      max_num_batched_tokens: 8192\n      max_num_seqs: 256\n      max_model_len: 32768\n      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n\npd_transfer")
 	repos := reposOf(dir, catalog, registry)
 	pools := &kernelPools{connector: "MultiConnector"} // a tier under P/D runs through a MultiConnector
 	for _, c := range []struct {
@@ -930,14 +1001,14 @@ func TestKernelPools_ApplyOffload_EachPoolByItsOwnKernel(t *testing.T) {
 		}
 		*c.dst = m
 	}
-	saved := []int64{kvCPUBlocks, blockSizeTokens}
-	defer func() { kvCPUBlocks, blockSizeTokens = saved[0], saved[1] }()
-	kvCPUBlocks, blockSizeTokens = 100, 64
+	saved := blockSizeTokens
+	defer func() { blockSizeTokens = saved }()
+	blockSizeTokens = 64
 
 	run := kvOffloadConfig{Enabled: true, CPUBytesToUse: 1 << 32, PerBlockBytes: 1,
 		Tiers: []kvOffloadTier{{DeviceClass: "nvme_gen4", DirectIO: true}}}
 	var pre, dec poolOverrides
-	pools.applyOffload(run, &pre, &dec)
+	pools.applyOffload(run, run, &pre, &dec)
 
 	if run.Tiers[0].ServiceTime != nil || run.PerBlockBytes != 1 {
 		t.Error("applyOffload mutated the run's offload description")
@@ -951,16 +1022,13 @@ func TestKernelPools_ApplyOffload_EachPoolByItsOwnKernel(t *testing.T) {
 		m    *kernelmodel.Model
 		o    poolOverrides
 	}{{"prefill", pools.prefill, pre}, {"decode", pools.decode, dec}} {
-		if c.o.KVOffload == nil || c.o.KVTransferTicksPerBlock == nil {
+		if c.o.KVOffload == nil {
 			t.Fatalf("%s pool: no offload override", c.name)
 		}
 		want := c.m.Kernel().SequenceVariableBytes(64)
 		bytesOf[c.name] = want
 		if got := c.o.KVOffload.PerBlockBytes; got != want {
 			t.Errorf("%s pool: %d bytes per block, its kernel says %d", c.name, got, want)
-		}
-		if got, d := *c.o.KVTransferTicksPerBlock, ns(c.m, "cpu_dram", kernel.DirectionFromTier, want); !isWholeTicksRoundedUp(got, d) {
-			t.Errorf("%s pool: legacy reload %d ticks, not its kernel's %d ns rounded up", c.name, got, d)
 		}
 		for _, b := range []int64{want, 1 << 20, 1 << 28} {
 			if got, d := c.o.KVOffload.Tiers[0].ServiceTime(false, b, 1), ns(c.m, "nvme_gen4", kernel.DirectionFromTier, b); !isWholeTicksRoundedUp(got, d) {
@@ -981,22 +1049,23 @@ func TestKernelPools_ApplyOffload_EachPoolByItsOwnKernel(t *testing.T) {
 
 // The first pool's adoption (adoptFirstPoolEngine) takes the rest of its engine from the kernel
 // too: the bounded per-sequence state the KV store charges, the prefix-hit layout under the
-// run's --swa-bounded-replay, and the startup note that reports the sequence charge.
+// pool's engine.swa_bounded_replay, and the startup note that reports the sequence charge.
 // DeepSeek-V4.1-Flash holds a bounded sequence state and its bounded replay changes the layout,
-// so neither check is vacuous.
+// so neither check is vacuous. The scenario is the only source of swa_bounded_replay (#2037): a
+// pool stating false cuts prefix hits as the model does with the replay off, which is what the
+// removed --swa-bounded-replay false did.
 func TestAdoptKernelDeployment_TakesTheSequenceStateAndPrefixHitFromTheKernel(t *testing.T) {
 	_, catalog, registry := kernelRepos(t)
 	orig := captureCmdLevelVars()
 	saved := []any{kernelScenario, kernelScenarioDir, registryPath, catalogPath, kernelOpened,
-		sequenceState, prefixHit, swaBoundedReplay.v, prefixCacheRecords}
+		sequenceState, prefixHit, prefixCacheRecords}
 	t.Cleanup(func() {
 		orig.restore()
 		kernelScenario, kernelScenarioDir, registryPath = saved[0].(string), saved[1].(string), saved[2].(string)
 		catalogPath = saved[3].(string)
 		kernelOpened, _ = saved[4].(*kernelmodel.Model)
 		sequenceState, prefixHit = saved[5].(kvSequenceState), saved[6].(kvPrefixHit)
-		swaBoundedReplay.v, _ = saved[7].(*bool)
-		prefixCacheRecords, _ = saved[8].(map[string]sim.PrefixCacheRecord)
+		prefixCacheRecords, _ = saved[7].(map[string]sim.PrefixCacheRecord)
 	})
 	m, err := kernelmodel.Open(dsparkScenario, reposOf(pdScenarios, catalog, registry))
 	if err != nil {
@@ -1009,19 +1078,19 @@ func TestAdoptKernelDeployment_TakesTheSequenceStateAndPrefixHitFromTheKernel(t 
 	if st.SequenceState.Hold == nil {
 		t.Fatal("non-vacuity: the DeepSeek-V4.1 fixture holds no bounded sequence state")
 	}
+	offDir := dsparkScenariosWithoutBoundedReplay(t)
 	off := false
-	for _, override := range []*bool{nil, &off} {
+	for _, c := range []struct {
+		name, dir string
+		replay    *bool
+	}{{"the scenario as stated", pdScenarios, nil}, {"swa_bounded_replay: false", offDir, &off}} {
 		var logBuf bytes.Buffer
 		logrus.SetOutput(&logBuf)
 		origLevel := logrus.GetLevel()
 		logrus.SetLevel(logrus.InfoLevel)
 		cmd := &cobra.Command{}
 		registerSimConfigFlags(cmd)
-		flags := []string{"--scenario", dsparkScenario, "--scenarios", pdScenarios, "--registry", registry, "--catalog", catalog}
-		if override != nil {
-			flags = append(flags, "--swa-bounded-replay", strconv.FormatBool(*override))
-		}
-		if err := cmd.ParseFlags(flags); err != nil {
+		if err := cmd.ParseFlags([]string{"--scenario", dsparkScenario, "--scenarios", c.dir, "--registry", registry, "--catalog", catalog}); err != nil {
 			t.Fatal(err)
 		}
 		adoptKernelDeployment(cmd)
@@ -1029,15 +1098,15 @@ func TestAdoptKernelDeployment_TakesTheSequenceStateAndPrefixHitFromTheKernel(t 
 		logrus.SetLevel(origLevel)
 
 		if sequenceState.Hold == nil || sequenceState.Gate == nil {
-			t.Errorf("override %v: the run holds no sequence state; the kernel states one", override)
+			t.Errorf("%s: the run holds no sequence state; the kernel states one", c.name)
 		} else if got, want := sequenceState.Hold(4096, 0), st.SequenceState.Hold(4096, 0); got != want {
-			t.Errorf("override %v: the run's sequence state holds %d blocks at 4096 tokens, the kernel's %d", override, got, want)
+			t.Errorf("%s: the run's sequence state holds %d blocks at 4096 tokens, the kernel's %d", c.name, got, want)
 		}
-		if want := m.PrefixHit(override).Hit; prefixHit != want {
-			t.Errorf("override %v: the run cuts prefix hits as %+v, the model as %+v", override, prefixHit, want)
+		if want := m.PrefixHit(c.replay).Hit; prefixHit != want {
+			t.Errorf("%s: the run cuts prefix hits as %+v, the model as %+v", c.name, prefixHit, want)
 		}
 		if note := build.SequenceFixedCharge("first pool", st); !strings.Contains(logBuf.String(), note) {
-			t.Errorf("override %v: the startup log lacks the sequence charge note %q", override, note)
+			t.Errorf("%s: the startup log lacks the sequence charge note %q", c.name, note)
 		}
 	}
 	if m.PrefixHit(nil).Hit == m.PrefixHit(&off).Hit {

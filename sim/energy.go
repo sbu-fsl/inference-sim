@@ -5,8 +5,8 @@ import (
 	"math"
 	"time"
 
-	"github.com/inference-sim/blis-substrate/contracts/engine"
-	"github.com/inference-sim/blis-substrate/contracts/kernel"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
 )
 
 // EnergyResources is the fixed order every per-resource sum runs in. Summing a map in

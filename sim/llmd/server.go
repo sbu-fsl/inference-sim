@@ -29,16 +29,20 @@ func (rt *desRuntime) RoundTrip(r *http.Request) (*http.Response, error) {
 // the vLLM Prometheus endpoint and the vLLM render endpoint.
 type modelServers struct {
 	g *Gateway
-	// rendered caches each instance's Prometheus text by the publish time it was rendered from.
+	// rendered caches each instance's Prometheus text by the publication it was rendered from: the
+	// time and the sequence number of every rank's published state (DEV-4).
 	rendered map[cluster.InstanceID]renderedMetrics
 }
 
 type renderedMetrics struct {
-	publishedAt int64
-	text        []byte
+	key  string
+	text []byte
 }
 
 func (m *modelServers) serve(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost && isScaleOutPath(r.URL.Path) && !m.g.servesRender(r.URL.Host) {
+		return respond(r, http.StatusForbidden, "application/json", scaleOutDisabled), nil
+	}
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/metrics":
 		inst := m.g.instanceAt(r.URL.Host)
@@ -60,6 +64,32 @@ func (m *modelServers) serve(r *http.Request) (*http.Response, error) {
 	default:
 		return respond(r, http.StatusNotFound, "text/plain", []byte("not served by the simulated model server\n")), nil
 	}
+}
+
+// scaleOutDisabled is vLLM's answer to a render or derender call when the server runs without
+// --enable-scale-out: HTTP 403 with this ErrorResponse (register_scale_out_api_routers,
+// vllm/entrypoints/scale_out/factories.py).
+var scaleOutDisabled = []byte(`{"error":{"message":"Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.","type":"PermissionDeniedError","param":null,"code":403}}`)
+
+// isScaleOutPath is whether vLLM gates path behind --enable-scale-out among the routes the
+// router calls: the render and derender routes.
+func isScaleOutPath(path string) bool {
+	return strings.HasSuffix(path, "/render") || strings.HasSuffix(path, "/derender")
+}
+
+// servesRender is whether the model server at host answers render calls. A host that is one of
+// the instances is answered by that instance's engine. Any other host (a render URL the router
+// config names) stands for the model servers: it serves them when every instance's engine does.
+func (g *Gateway) servesRender(host string) bool {
+	if inst := g.instanceAt(host); inst != nil {
+		return inst.ServesRender()
+	}
+	for _, ep := range g.endpoints {
+		if !ep.inst.ServesRender() {
+			return false
+		}
+	}
+	return true
 }
 
 // renderCompletions answers vLLM's /v1/completions/render for a token-ID prompt: the rendered
@@ -175,6 +205,17 @@ func respond(r *http.Request, code int, contentType string, body []byte) *http.R
 	}
 }
 
+// publicationKey identifies the states an endpoint's engines published, for the rendered-text
+// cache: each rank's publication time and sequence number (DEV-4). The time alone is not enough,
+// because an engine can publish twice at one instant.
+func publicationKey(ems []sim.EngineMetrics) string {
+	var b strings.Builder
+	for _, e := range ems {
+		fmt.Fprintf(&b, "%d@%d;", e.Seq, e.PublishedAt)
+	}
+	return b.String()
+}
+
 // metricsText renders an instance's published engine metrics as vLLM's Prometheus exposition.
 //
 // A data-parallel replica endpoint (#1909) serves every rank's engine, and vLLM labels each
@@ -187,13 +228,12 @@ func (m *modelServers) metricsText(inst *cluster.InstanceSimulator) []byte {
 		ranks = []*cluster.InstanceSimulator{inst}
 	}
 	ems := make([]sim.EngineMetrics, len(ranks))
-	var publishedAt int64
 	for k, r := range ranks {
 		ems[k] = r.EngineMetricsAt(now)
-		publishedAt = max(publishedAt, ems[k].PublishedAt)
 	}
+	key := publicationKey(ems)
 	em := ems[0]
-	if c, ok := m.rendered[inst.ID()]; ok && c.publishedAt == publishedAt {
+	if c, ok := m.rendered[inst.ID()]; ok && c.key == key {
 		return c.text
 	}
 	model := m.g.servedModel(inst)
@@ -221,7 +261,7 @@ func (m *modelServers) metricsText(inst *cluster.InstanceSimulator) []byte {
 			float64(toTime(em.PublishedAt).UnixNano())/1e9)
 	}
 	text := b.Bytes()
-	m.rendered[inst.ID()] = renderedMetrics{publishedAt: publishedAt, text: text}
+	m.rendered[inst.ID()] = renderedMetrics{key: key, text: text}
 	return text
 }
 

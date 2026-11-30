@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/inference-sim/blis-substrate/contracts/spec/result"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/result"
 
 	"github.com/inference-sim/inference-sim/sim/workload"
 )
@@ -235,6 +235,9 @@ type capRequest struct {
 	HandledBy string  `json:"handled_by"`
 	TTFT      float64 `json:"ttft_ms"`
 	E2E       float64 `json:"e2e_ms"`
+	// Planned is a session round that was planned and never issued: it has a row but no prompt,
+	// and is not a generated request.
+	Planned bool
 }
 
 // capRunRows is capRun, returning the Result's per-request rows too.
@@ -247,7 +250,8 @@ func capRunRows(t *testing.T, args ...string) (capOut, []capRequest) {
 	var rows []capRequest
 	for _, r := range parseResult(t, stdout).RequestRows {
 		c := capRequest{SLOClass: r.SLOClass, TenantID: r.TenantID, SessionID: r.SessionID, Round: r.RoundIndex,
-			ArrivedAt: float64(r.ArrivalUs) / 1e6, Prompt: r.PromptTokens, HandledBy: r.Instance}
+			ArrivedAt: float64(r.ArrivalUs) / 1e6, Prompt: r.PromptTokens, HandledBy: r.Instance,
+			Planned: r.Fate == result.FateNotStarted && r.PromptTokens == 0}
 		if r.TTFTUs != nil {
 			c.TTFT = float64(*r.TTFTUs) / 1e3
 		}
@@ -258,23 +262,6 @@ func capRunRows(t *testing.T, args ...string) (capOut, []capRequest) {
 	}
 	return parseCapOut(t, stdout), rows
 }
-
-// meanTTFTBy is the mean TTFT of completed requests, by key, with the count of each.
-func meanTTFTBy(rows []capRequest, key func(capRequest) string) (mean map[string]float64, n map[string]int) {
-	mean, n = map[string]float64{}, map[string]int{}
-	for _, r := range rows {
-		if r.E2E > 0 {
-			mean[key(r)] += r.TTFT
-			n[key(r)]++
-		}
-	}
-	for k := range mean {
-		mean[k] /= float64(n[k])
-	}
-	return mean, n
-}
-
-func bySLOClass(r capRequest) string { return r.SLOClass }
 
 // classMix is a burst of three SLO classes on one engine, enough to queue: critical (30%),
 // sheddable (40%) and batch (30%), 120 requests of 2000 prompt and 128 output tokens.
@@ -332,32 +319,21 @@ func TestCapabilityMatrix_Policies(t *testing.T) {
 		}
 	})
 
-	t.Run("saturation detectors/each labels an overload and not a light load", func(t *testing.T) {
+	t.Run("saturation detector/labels an overload and not a light load", func(t *testing.T) {
 		t.Parallel()
-		label := func(rate string) map[string]string {
-			// Seed 13: composite also false-alarms on this light load at seed 11 (one of eight
-			// seeds checked, 1, 2, 3, 5, 11, 13, 17, 23), which DEV-10's stated false-alarm rate
-			// is to account for; this law checks the label, not that rate.
-			o := capRun(t, runArgs(colocated(1), "--seed", "13", "--num-requests", "600", "--rate", rate, "--prompt-tokens", "2000",
-				"--output-tokens", "200", "--detectors", "all")...)
-			o.conserves(t, 600)
-			labels := map[string]string{}
-			if r := parseResult(t, o.stdout); r.Reports.Saturation != nil {
-				for d, l := range r.Reports.Saturation["final"].(map[string]any) {
-					labels[d] = l.(string)
-				}
+		label := func(rate, n string) string {
+			o := capRun(t, runArgs(colocated(1), "--seed", "13", "--num-requests", n, "--rate", rate, "--prompt-tokens", "2000",
+				"--output-tokens", "200", "--detectors", "settle")...)
+			r := parseResult(t, o.stdout)
+			if r.Reports.Saturation == nil {
+				t.Fatalf("rate %s: no saturation block", rate)
 			}
-			return labels
+			return r.Reports.Saturation["final"].(map[string]any)["settle"].(string)
 		}
-		light, heavy := label("1"), label("60")
-		// backlog-drift is not held to this law, because it fails it: through this overload's
-		// whole arrival phase its in-flight count grows from 59 to 569 while its running slope
-		// stays 0 and every event reads STABLE, and a light 120-request run (1-5 in flight)
-		// reads OVERLOADED in two of three seeds -- a detector defect, recorded as a known gap.
-		for _, d := range []string{"composite", "threshold", "peak-rate"} {
-			if light[d] != "STABLE" || heavy[d] == "STABLE" || heavy[d] == "" {
-				t.Errorf("%s labels a light load %q and a 12x overload %q", d, light[d], heavy[d])
-			}
+		// The overload's backlog grows through its whole arrival phase (inference-sim#1927: the
+		// roster's backlog-drift read it STABLE); the light load's does not.
+		if light, heavy := label("1", "600"), label("60", "1200"); light != "SETTLED" || heavy != "OVERLOADED" {
+			t.Errorf("a light load reads %s and a 12x overload %s; want SETTLED and OVERLOADED", light, heavy)
 		}
 	})
 
@@ -380,7 +356,7 @@ func TestCapabilityMatrix_Policies(t *testing.T) {
 }
 
 // capRawCLI runs `blis args...` exactly as given (no repository flags appended), for the
-// commands that take neither a scenario nor a registry: convert and compose.
+// command that takes neither a scenario nor a registry: convert.
 func capRawCLI(t *testing.T, args ...string) string {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestKernelCLILeg$")
@@ -391,25 +367,6 @@ func capRawCLI(t *testing.T, args ...string) string {
 		t.Fatalf("blis %s: %v\n%s", strings.Join(args, " "), err, lastLines(errBuf.String(), 5))
 	}
 	return out.String()
-}
-
-// capVariant writes the kernel module's scenario file, edited by each old->new pair, into a fresh
-// directory as variant.yaml.
-func capVariant(t *testing.T, file string, edits ...string) string {
-	t.Helper()
-	scenarios, _, _ := kernelRepos(t)
-	body := readFile(t, filepath.Join(scenarios, file))
-	for i := 0; i+1 < len(edits); i += 2 {
-		if !strings.Contains(body, edits[i]) {
-			t.Fatalf("%s has no %q to edit", file, edits[i])
-		}
-		body = strings.Replace(body, edits[i], edits[i+1], 1)
-	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "variant.yaml"), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
 }
 
 // pdBase is the committed 3P1D scenario's topology, with dir/file naming the scenario.
@@ -467,14 +424,14 @@ schedulingProfiles:
 func TestCapabilityMatrix_Compositions(t *testing.T) {
 	t.Run("P/D + MTP + pools with unequal engines", func(t *testing.T) {
 		t.Parallel()
-		const draft = "      speculative:\n        method: mtp\n        num_spec_tokens: 3\n"
+		const draft = "      speculative_config: {method: mtp, num_speculative_tokens: 3}\n"
 		// The decode pool runs a smaller engine than the prefill pool: fewer sequences and
-		// less of its memory for KV. Both draft (speculation must agree across a handoff).
+		// less of its memory for KV. Both draft (here the same speculation; pools may also differ, TestPDPools_).
 		variant := func(decodeSeqs string) string {
 			return writeScenarioVariant(t,
-				"      gpu_memory_utilization: 0.9\n  - role: decode", "      gpu_memory_utilization: 0.9\n"+draft+"  - role: decode",
-				"      max_num_seqs: 256\n      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.9\n\npd_transfer",
-				"      max_num_seqs: "+decodeSeqs+"\n      max_model_len: 32768\n      cudagraph_mode: PIECEWISE\n      gpu_memory_utilization: 0.8\n"+draft+"\npd_transfer")
+				"      compilation_config: {cudagraph_mode: PIECEWISE}\n  - role: decode", "      compilation_config: {cudagraph_mode: PIECEWISE}\n"+draft+"  - role: decode",
+				"      max_num_seqs: 256\n      max_model_len: 32768\n      gpu_memory_utilization: 0.9\n      compilation_config: {cudagraph_mode: PIECEWISE}\n\npd_transfer",
+				"      max_num_seqs: "+decodeSeqs+"\n      max_model_len: 32768\n      gpu_memory_utilization: 0.8\n      compilation_config: {cudagraph_mode: PIECEWISE}\n"+draft+"\npd_transfer")
 		}
 		wide, narrow := variant("256"), variant("4")
 		load := burst(24, 12, 1500, 128)
@@ -506,7 +463,9 @@ func TestCapabilityMatrix_Compositions(t *testing.T) {
 		t.Parallel()
 		// One data-parallel group per logical instance, and its run/replay parity, are proven by
 		// TestINV13_RunReplayParity_MoEDP.
-		off := capVariant(t, dpScenario, "enable_expert_parallel: true", "enable_expert_parallel: false")
+		scenarios, _, _ := kernelRepos(t)
+		off := writeVariant(t, filepath.Join(scenarios, dpScenario),
+			setField("Deployment", "false", "pools", "role=colocated", "parallel", "enable_expert_parallel"))
 		args := burst(40, 10, 512, 256)
 		ep := capRun(t, runArgs(append([]string{"--scenario", dpScenario, "--num-instances", "1", "--seed", "3"}, args...))...)
 		noEP := capRun(t, runArgs(append([]string{"--scenarios", off, "--scenario", "variant.yaml", "--num-instances", "1", "--seed", "3"}, args...))...)
@@ -582,10 +541,10 @@ func TestCapabilityMatrix_Compositions(t *testing.T) {
 		if len(rows) != 4 {
 			t.Errorf("%d request rows for 2 sessions x 2 rounds", len(rows))
 		}
-		// accumulate replay carries each round's prompt and answer into the next round's
-		// prompt. (The exact reconstruction -- round 1's prompt equal to the recorded 1500 and
-		// 1200 -- is one token short per round, #1893: the session manager carries output-1
-		// tokens forward. Asserted here once that is fixed.)
+		// Accumulate replay carries each round's prompt and answer into the next round's prompt,
+		// and reconstructs the recorded prompts exactly: round 1 is the 1500 and 1200 tokens the
+		// trace recorded. The session manager grows the context by the tokens the round emitted
+		// (SIM-12), not by the decode-step count, which is one fewer.
 		prompt := map[string]map[int]int{}
 		for _, r := range rows {
 			if prompt[r.SessionID] == nil {
@@ -593,10 +552,51 @@ func TestCapabilityMatrix_Compositions(t *testing.T) {
 			}
 			prompt[r.SessionID][r.Round] = r.Prompt
 		}
+		recorded := map[int]int{1000: 1500, 800: 1200} // round 0 prompt -> round 1 prompt
 		for sid, rounds := range prompt {
-			if rounds[1] <= rounds[0] {
-				t.Errorf("session %s: round 1's prompt (%d tokens) did not grow past round 0's (%d)", sid, rounds[1], rounds[0])
+			if want, ok := recorded[rounds[0]]; !ok || rounds[1] != want {
+				t.Errorf("session %s: round 0 prompt %d, round 1 prompt %d; want round 1 to be the recorded %d", sid, rounds[0], rounds[1], want)
 			}
+		}
+	})
+
+	t.Run("accumulate sessions: each follow-up round's prompt is the context plus the new input, exactly", func(t *testing.T) {
+		t.Parallel()
+		// Closed-loop sessions of three rounds, each round a 500-token input and a 50-token
+		// output: round 1 is 500 + 50 + 500 = 1050 tokens and round 2 is 1050 + 50 + 500 = 1600.
+		// Counting the decode steps and not the tokens emitted left each round one token short
+		// (1049, 1598). Command: blis run --scenarios testdata/scenarios --scenario
+		// llama-3.1-70b-instruct-h200-tp4-4node.yaml --num-instances 1 --seed 11 --horizon 900000000
+		// --workload-spec <the spec below>.
+		spec := capSpecBody(t, "version: \"2\"\nseed: 7\ncategory: reasoning\naggregate_rate: 2\nnum_requests: 6\nclients:\n"+
+			"  - id: chat\n    tenant_id: t\n    slo_class: standard\n    rate_fraction: 1\n    closed_loop: true\n"+
+			"    arrival: {process: poisson}\n"+
+			"    input_distribution: {type: constant, params: {value: 500}}\n"+
+			"    output_distribution: {type: constant, params: {value: 50}}\n"+
+			"    reasoning:\n      reason_ratio_distribution: {type: constant, params: {value: 0}}\n"+
+			"      multi_turn: {max_rounds: 3, think_time_us: 500000, context_growth: accumulate}\n")
+		o, rows := capRunRows(t, runArgs(colocated(1), "--workload-spec", spec)...)
+		want := map[int]int{0: 500, 1: 1050, 2: 1600}
+		if len(rows) == 0 {
+			t.Fatal("no request rows")
+		}
+		rounds := map[int]int{}
+		issued := 0
+		for _, r := range rows {
+			if r.Planned {
+				continue
+			}
+			issued++
+			rounds[r.Round]++
+			if r.Prompt != want[r.Round] {
+				t.Errorf("session %s round %d: prompt %d tokens, want %d", r.SessionID, r.Round, r.Prompt, want[r.Round])
+			}
+		}
+		if rounds[1] == 0 || rounds[2] == 0 {
+			t.Errorf("rounds seen %v: the run must reach rounds 1 and 2 for the table to be tested", rounds)
+		}
+		if got := o.num("total_output_tokens"); got != float64(issued*50) {
+			t.Errorf("total output tokens = %v, want %d: %d requests of 50", got, issued*50, issued)
 		}
 	})
 
@@ -906,21 +906,5 @@ func TestCapabilityMatrix_Workloads(t *testing.T) {
 			t.Errorf("servegen: mean prompt %.1f and %v output tokens over %v requests; the dataset states 500 and 40",
 				o.meanPrompt(), o.num("total_output_tokens"), o.num("completed_requests"))
 		}
-	})
-
-	t.Run("compose: the merged spec serves both sources", func(t *testing.T) {
-		t.Parallel()
-		a := capSpec(t, 4, 20, capClient("chat", "critical", 1, 500, 64, ""))
-		b := capSpec(t, 2, 10, capClient("batch", "batch", 1, 3000, 32, ""))
-		merged := capFile(t, "merged.yaml", capRawCLI(t, "compose", "--from", a, "--from", b))
-		// compose drops num_requests (#1906), so the horizon bounds the run.
-		args := with(colocated(1)[:len(colocated(1))-2], "--horizon", "10000000")
-		o, rows := capRunRows(t, runArgs(args, "--workload-spec", merged)...)
-		o.conserves(t, int(o.num("injected_requests")))
-		_, n := meanTTFTBy(rows, bySLOClass)
-		if n["critical"] == 0 || n["batch"] == 0 {
-			t.Errorf("the composed spec served %v; both sources must contribute", n)
-		}
-		capRunReplay(t, args, []string{"--workload-spec", merged}, nil)
 	})
 }

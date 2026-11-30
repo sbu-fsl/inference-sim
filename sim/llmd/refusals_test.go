@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	cengine "github.com/inference-sim/blis-vllm/compat/engine"
+	cengine "github.com/inference-sim/inference-sim/engines/vllm/core/runconfig"
 
-	_ "github.com/inference-sim/blis-vllm/compat/lora" // registers the adapter registry the engine builds
+	_ "github.com/inference-sim/inference-sim/engines/vllm/core/lora" // registers the adapter registry the engine builds
 
 	"github.com/inference-sim/inference-sim/sim/cluster"
 )
@@ -27,7 +27,7 @@ func TestStartupRefusalMessages(t *testing.T) {
 	pd := func() cluster.DeploymentConfig {
 		dep := testDeployment(4)
 		dep.PrefillInstances, dep.DecodeInstances = 2, 2
-		dep.PDTransferTime = func(tokens int64, _, _ cluster.InstanceID) int64 { return 50 }
+		setPDPrice(&dep, func(tokens int64) int64 { return 50 })
 		return dep
 	}
 	run := func(dep cluster.DeploymentConfig, o Options) error {

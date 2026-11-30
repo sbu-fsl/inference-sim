@@ -11,10 +11,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/inference-sim/blis-substrate/contracts/engine"
-	"github.com/inference-sim/blis-substrate/load"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/load"
 
-	coreengine "github.com/inference-sim/blis-vllm/vllmengine"
+	coreengine "github.com/inference-sim/inference-sim/engines/vllm/vllmengine"
 )
 
 // A run opens its catalog and registry once and builds every engine over that Data
@@ -65,7 +65,7 @@ func TestEngineDataLeg(t *testing.T) {
 
 // What this proves and what it does not: it counts the host's own opener and the Data handed
 // to the host's engine-build seam, so it fails if the host opens its Data twice or hands two
-// builds different Data. It cannot see blis-vllm opening data inside a build (that opener is
+// builds different Data. It cannot see the vLLM engine opening data inside a build (that opener is
 // unexported there), so it does not by itself fail on the old roots-based path; the report
 // test below and the root-refusal test do.
 func TestRun_OpensItsDataOnceForEveryPoolsEngine(t *testing.T) {
@@ -127,7 +127,7 @@ func TestContractEngine_EveryPoolsLookupsLandInTheRunsOneReport(t *testing.T) {
 	}
 	var after []int
 	for pool := 0; pool < 2; pool++ {
-		spec := engine.Spec{Kind: "vllm", UpstreamVersion: "0.32.0", Roots: contractRoots(scenarioPath), Pool: pool, Seed: 1}
+		spec := engine.Spec{Kind: "vllm", UpstreamVersion: "0.34.0+0fda86a35419", Roots: contractRoots(scenarioPath), Pool: pool, Seed: 1}
 		if _, err := newContractEngine(spec, data); err != nil {
 			t.Fatalf("pool %d: %v", pool, err)
 		}
@@ -162,7 +162,7 @@ func TestContractEngine_RootBesideDataIsRefusedAndDataAloneBuilds(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec := engine.Spec{Kind: "vllm", UpstreamVersion: "0.32.0", Pool: 0, Seed: 1}
+	spec := engine.Spec{Kind: "vllm", UpstreamVersion: "0.34.0+0fda86a35419", Pool: 0, Seed: 1}
 
 	roots := contractRoots(scenarioPath)
 	for k := range roots {
@@ -187,18 +187,33 @@ func TestContractEngine_RootBesideDataIsRefusedAndDataAloneBuilds(t *testing.T) 
 }
 
 // A scenario whose engine the factory refuses at startup (a combination the engine does not
-// build, such as KV transfer with data parallelism) is a refusal the user can fix, so the CLI
-// reports it as one message and exits 1, and does not dump a goroutine trace (exit 2).
+// build, here a pool with no room for a KV cache block) is a refusal the user can fix, so the CLI
+// reports it as one message and exits 1, and does not dump a goroutine trace (exit 2). The fixture
+// was a prefill data-parallel group that spans nodes until blis-vllm#267 made the engine build it.
 func TestCLI_AnEngineRefusedAtStartupIsAFatalMessageNotAPanic(t *testing.T) {
 	scenarios, err := filepath.Abs(pdScenarios)
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"run", "--scenarios", scenarios, "--scenario", "minimax-m2.5-gb200-1p1d-dp2.yaml",
-		"--num-instances", "2", "--prefill-instances", "1", "--decode-instances", "1", "--num-requests", "4"}
-	if _, statErr := os.Stat(filepath.Join(scenarios, "minimax-m2.5-gb200-1p1d-dp2.yaml")); statErr != nil {
-		t.Fatalf("the fixture this test runs is missing from %s: %v", pdScenarios, statErr)
+	const name = "minimax-m2.5-gb200-1p1d-dp2.yaml"
+	raw, err := os.ReadFile(filepath.Join(scenarios, name))
+	if err != nil {
+		t.Fatalf("the fixture this test runs is missing from %s: %v", pdScenarios, err)
 	}
+	// A GPU memory utilization that leaves no room for the cache after the weights.
+	tight := strings.ReplaceAll(string(raw), "gpu_memory_utilization: 0.9", "gpu_memory_utilization: 0.05")
+	if tight == string(raw) {
+		t.Fatal("the fixture states no gpu_memory_utilization to lower")
+	}
+	dir := filepath.Join(t.TempDir(), "scenarios") // the scenario names a router configuration beside it
+	if err := os.CopyFS(dir, os.DirFS(scenarios)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(tight), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"run", "--scenarios", dir, "--scenario", name,
+		"--num-instances", "2", "--prefill-instances", "1", "--decode-instances", "1", "--num-requests", "4"}
 	_, stderr, runErr := runKernelCLI(t, args...)
 	if runErr == nil {
 		t.Fatalf("the engine refuses this scenario at startup, and the run succeeded")
@@ -206,7 +221,7 @@ func TestCLI_AnEngineRefusedAtStartupIsAFatalMessageNotAPanic(t *testing.T) {
 	if strings.Contains(stderr, "goroutine ") || strings.Contains(stderr, "panic:") {
 		t.Errorf("a startup refusal dumped a panic:\n%s", lastLines(stderr, 6))
 	}
-	if !strings.Contains(stderr, "level=fatal") || !strings.Contains(stderr, "not built yet") {
+	if !strings.Contains(stderr, "level=fatal") || !strings.Contains(stderr, "No available memory for the cache blocks") {
 		t.Errorf("the refusal is not reported as a fatal message naming why:\n%s", lastLines(stderr, 4))
 	}
 	var ee *exec.ExitError

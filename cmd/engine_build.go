@@ -3,48 +3,86 @@ package cmd
 import (
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"github.com/inference-sim/blis-substrate/contracts/engine"
-	"github.com/inference-sim/blis-substrate/contracts/spec/acceptance"
-	"github.com/inference-sim/blis-substrate/contracts/spec/deployment"
-	"github.com/inference-sim/blis-substrate/load"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/env"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/plan"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/acceptance"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/coefficient"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/deployment"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/fields"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/result"
+	"github.com/inference-sim/inference-sim/substrate/contracts/units"
+	"github.com/inference-sim/inference-sim/substrate/load"
 
-	blisvllm "github.com/inference-sim/blis-vllm"
-	"github.com/inference-sim/blis-vllm/compat/build"
-	cengine "github.com/inference-sim/blis-vllm/compat/engine"
-	"github.com/inference-sim/blis-vllm/compat/kernelmodel"
-	coreengine "github.com/inference-sim/blis-vllm/vllmengine"
+	blisvllm "github.com/inference-sim/inference-sim/engines/vllm"
+	"github.com/inference-sim/inference-sim/engines/vllm/core/build"
+	"github.com/inference-sim/inference-sim/engines/vllm/core/kernelmodel"
+	cengine "github.com/inference-sim/inference-sim/engines/vllm/core/runconfig"
+	coreengine "github.com/inference-sim/inference-sim/engines/vllm/vllmengine"
 
-	// Linking these registers the compatibility engine's constructors: compat/kv the KV store
-	// sim.NewEngine builds (sim.NewKVStoreFromConfig), compat/lora the adapter registry
-	// (sim.NewAdapterRegistryFunc). The build site is the one place that links them.
-	_ "github.com/inference-sim/blis-vllm/compat/kv"
-	_ "github.com/inference-sim/blis-vllm/compat/lora"
+	"math"
+	"time"
+
 	"github.com/inference-sim/inference-sim/internal/stack"
 	"github.com/inference-sim/inference-sim/sim"
 	"github.com/inference-sim/inference-sim/sim/cluster"
 	"github.com/inference-sim/inference-sim/sim/workload"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/hardware"
+	specmodel "github.com/inference-sim/inference-sim/substrate/contracts/spec/model"
 )
 
-// The one place inference-sim builds blis-vllm (#2021 B2). The engine's configuration -- the
-// scenario's engine-side blocks and the command line's restatements of them -- is decoded and
-// resolved by blis-vllm's compat/build, which cmd calls only from here, handing the inputs over
-// unread. A refusal comes back as an error; the CLI boundary turns it into the fatal exit.
+// The one place inference-sim builds the vLLM engine (#2021 B2). The engine's configuration -- the
+// scenario's engine-side blocks -- is decoded and resolved by the engine's build package (engines/vllm/core/build), which cmd
+// calls only from here, handing the inputs over unread. A refusal comes back as an error; the CLI boundary turns it into the fatal exit.
 
-// resolveKVOffloadConfig resolves the run's KV offload: the scenario's offload block (#1910)
-// and the --kv-offload-config file, which may only restate it (build.ResolveKVOffloadConfig).
+// resolveKVOffloadConfig resolves the run's KV offload from the scenario's offload block
+// (#1910), the only source (#2037): build.ResolveKVOffloadConfig is given no file.
 // Single construction site (R4), shared by run and replay for INV-13 parity.
-func resolveKVOffloadConfig(cmd *cobra.Command) kvOffloadConfig {
-	cfg, err := build.ResolveKVOffloadConfig(kernelScenario, scenarioOffload, kvOffloadConfigPath,
-		blockSizeTokens, mustRunData())
+func resolveKVOffloadConfig() kvOffloadConfig { return resolveOffloadBlock(scenarioOffload) }
+
+// resolveDecodeKVOffloadConfig is the decode pool's offload under P/D: its own block, else the
+// deployment's, and none for a pool that states none. The run's one config (resolveKVOffloadConfig)
+// is the prefill pool's (the colocated pool's for a colocated run).
+func resolveDecodeKVOffloadConfig() kvOffloadConfig {
+	return resolveOffloadBlock(scenarioDecodeOffload)
+}
+
+func resolveOffloadBlock(o *deployment.Offload) kvOffloadConfig {
+	cfg, err := build.ResolveKVOffloadConfig(kernelScenario, o, "", blockSizeTokens, mustRunData())
 	if err != nil {
 		logrus.Fatalf("%v", err)
 	}
 	return cfg
+}
+
+// runOffloads are the offload blocks the run's pools state, each with the deployment's applied:
+// the first-served pool's (the prefill pool's under P/D, else the colocated pool's) and the decode
+// pool's, nil for a pool with none. A shape that lists no pools (a deployment-less run) has the
+// deployment's block for both.
+func runOffloads(sh scenarioShapeT) (first, decode *deployment.Offload) {
+	if len(sh.PoolOffloads) == 0 || len(sh.PoolOffloads) != len(sh.Roles) {
+		return sh.Offload, sh.Offload
+	}
+	first, decode = sh.PoolOffloads[0], sh.PoolOffloads[0]
+	for i, r := range sh.Roles {
+		switch r {
+		case deployment.RolePrefill:
+			first = sh.PoolOffloads[i]
+		case deployment.RoleDecode:
+			decode = sh.PoolOffloads[i]
+		}
+	}
+	return first, decode
 }
 
 // loadCatalogStorageDevices is the run's storage-device table, read by the engine from the
@@ -52,7 +90,7 @@ func resolveKVOffloadConfig(cmd *cobra.Command) kvOffloadConfig {
 // openEngineData opens the catalog and registry the options name: a fresh load.Data with an
 // empty selected-entry report (kernelmodel.OpenData keeps no cache). runData calls it once for
 // a run and hands that Data to the simulator and to every engine (newContractEngine). It is the
-// build site's, as every use of blis-vllm is.
+// build site's, as every use of the vLLM engine is.
 var openEngineData = func(o load.Options) (*load.Data, error) { return kernelmodel.OpenData(o) }
 
 func loadCatalogStorageDevices(data *load.Data) (map[string]build.KVOffloadDevice, error) {
@@ -74,13 +112,12 @@ const (
 // for diagnostics that name it.
 const catalogStorageDevicesRelPath = build.CatalogStorageDevicesRelPath
 
-// engineKnobFlags gathers the command line's restatements of the scenario's per-pool engine
-// knobs, unread, for the engine to check against the scenario.
+// engineKnobFlags are the command line's restatements of the scenario's per-pool engine knobs:
+// none (#2021 B6, #2037). Every pool runs the long_prefill_token_threshold and
+// data_parallel_load_balancing it states; the zero value tells the engine no flag was given,
+// so a pool that states no mode runs vLLM's default.
 func engineKnobFlags() build.EngineKnobFlags {
-	return build.EngineKnobFlags{
-		// long_prefill_token_threshold has no flag (#2021 B6): every pool runs what it states.
-		DPLoadBalancing: dpLoadBalancing, DPLoadBalancingFromFlag: dpLoadBalancingFromFlag,
-	}
+	return build.EngineKnobFlags{DPLoadBalancing: defaultDPLoadBalancing}
 }
 
 // runEngineKnobs is the run-wide long-prefill threshold and DP load-balancing mode
@@ -117,8 +154,25 @@ const (
 // workload states and the command line. CLI boundary: a refusal is fatal; a selector flag
 // given to a run that does not speculate is warned about and ignored.
 func resolveAcceptance(cmd *cobra.Command, k int, method string) (build.Acceptance, bool) {
+	return resolveAcceptanceFor(cmd, kernelOpened, k, method)
+}
+
+// resolveAcceptanceFor is resolveAcceptance for the pool m (nil when no pool is open): the lookup's
+// key takes m's own speculative block, so each P/D pool resolves its own acceptance
+// (inference-sim#2125).
+func resolveAcceptanceFor(cmd *cobra.Command, m *engineModel, k int, method string) (build.Acceptance, bool) {
 	fl := cmd.Flags()
-	a, speculating, err := build.ResolveAcceptance(build.AcceptanceInputs{
+	if err := checkRealisationFlag(fl); err != nil {
+		logrus.Fatalf("%v", err)
+	}
+	if sglangSpeculation.Algorithm != "" {
+		for _, f := range []string{build.AcceptanceRateFlag, build.AcceptanceLengthFlag} {
+			if fl.Changed(f) {
+				logrus.Fatalf("%v", sglangSpeculationRefusal(f))
+			}
+		}
+	}
+	a, speculating, err := build.ResolveAcceptance(poolAcceptanceInputs(m, build.AcceptanceInputs{
 		Scenario: kernelScenario, Shape: scenarioShape, Data: mustRunData(), Hardware: gpu,
 		Workload: workloadAcceptance,
 		Flags: build.AcceptanceFlags{
@@ -127,8 +181,9 @@ func resolveAcceptance(cmd *cobra.Command, k int, method string) (build.Acceptan
 			Thinking: speculativeThinking, Category: speculativeCategory, FallbackCategory: speculativeFallbackCategory,
 			ThinkingSet: fl.Changed(build.AcceptanceThinkingFlag), CategorySet: fl.Changed(build.AcceptanceCategoryFlag),
 			FallbackSet: fl.Changed(build.AcceptanceFallbackFlag),
+			Realisation: acceptance.Realisation(speculativeRealisation),
 		},
-	}, k, method)
+	}), k, method)
 	if err != nil {
 		logrus.Fatalf("%v", err)
 	}
@@ -137,10 +192,44 @@ func resolveAcceptance(cmd *cobra.Command, k int, method string) (build.Acceptan
 	}
 	// The command line's and the workload's acceptance layers reach the engine's kernel too: a
 	// pool verifying adaptively sizes its draft budget from the run's acceptance
-	// (kernelmodel.SetAcceptanceOverrides, blis-latency-kernel#89), which must be the one the run
+	// (kernelmodel.SetAcceptanceOverrides, https://github.com/inference-sim/blis-latency-kernel/issues/89), which must be the one the run
 	// resolved here. The engines are built after this (engineDriverFactory).
 	setAcceptanceOverrides(fl, k)
 	return a, speculating
+}
+
+// acceptanceEngineVLLM is the engine name `blis acceptance --engine` takes.
+const acceptanceEngineVLLM = build.Engine
+
+// vllmAcceptanceRequest is req with the vLLM engine's part of the lookup's key stated as a run
+// states it: the engine, its defaults, and the draft sampler and verifier the speculative block's
+// sample methods (or the defaults) resolve to.
+func vllmAcceptanceRequest(req acceptance.Request, draftSample, rejectionSample string) acceptance.Request {
+	in := build.AcceptanceInputs{}.VLLMInputsSampling(draftSample, rejectionSample)
+	req.Engine, req.DefaultDraftSampler, req.DefaultVerifier = in.Engine, in.DefaultDraftSampler, in.DefaultVerifier
+	req.DraftSampler, req.Verifier = in.DraftSampler, in.Verifier
+	return req
+}
+
+// poolAcceptanceInputs is in with pool m's part of the lookup's key, from the speculative
+// block of the engine it opened (none when m is nil): the drafter it names
+// (speculative_config.model, the catalog drafter; inference-sim/inference-sim#2142), its draft
+// sampler and verifier as vLLM resolves them, defaults included, the engine "vllm" and vLLM's own
+// defaults (build.AcceptanceInputs.VLLMInputs). A pool that names no drafter drafts with the
+// target's own speculator.
+func poolAcceptanceInputs(m *engineModel, in build.AcceptanceInputs) build.AcceptanceInputs {
+	if m == nil {
+		return in.VLLMInputs(nil)
+	}
+	e, err := m.Engine()
+	if err != nil {
+		logrus.Fatalf("reading the %s pool's speculative settings: %v", m.Role(), err)
+	}
+	in = in.VLLMInputs(e.Speculative)
+	if e.Speculative != nil {
+		in.Drafter = e.Speculative.DraftModel
+	}
+	return in
 }
 
 // The P/D pools (build.OpenPools and its pricing), as the run uses them.
@@ -148,8 +237,11 @@ func resolveAcceptance(cmd *cobra.Command, k int, method string) (build.Acceptan
 // kernelPools is a disaggregated kernel run's per-role wiring: one kernel per pool.
 type kernelPools struct {
 	prefill, decode *kernelmodel.Model
-	// connector is the scenario's pd_transfer.connector.
-	connector string
+	// connector is the prefill pool's KV connector and decodeConnector the decode pool's (each pool's
+	// own pd_transfer.connector, else the deployment's).
+	connector, decodeConnector string
+	// p2p is whether the handoff is vLLM's p2p tier's (build.Pools.P2P).
+	p2p bool
 }
 
 // pools is p as the engine's pools (nil for a colocated run).
@@ -157,7 +249,7 @@ func (p *kernelPools) pools() *build.Pools {
 	if p == nil {
 		return nil
 	}
-	return &build.Pools{Prefill: p.prefill, Decode: p.decode, Connector: p.connector}
+	return &build.Pools{Prefill: p.prefill, Decode: p.decode, Connector: p.connector, DecodeConnector: p.decodeConnector, P2P: p.p2p}
 }
 
 // runTopology is the run's instance counts as they stand.
@@ -171,9 +263,15 @@ func runTopology() build.Topology {
 func fatalf(format string, args ...any) { logrus.Fatalf(format, args...) }
 
 // scenarioEndpointTopology uses the same role-specific kernel placements that price KV
-// handoffs (build.EndpointPlacements), as the cluster's endpoint topology.
+// handoffs (build.EndpointGroupPlacements), as the cluster's endpoint topology.
 func scenarioEndpointTopology(model *kernelmodel.Model, pools *kernelPools, total, prefill, decode int) (map[cluster.InstanceID]cluster.EndpointTopology, error) {
-	placed, err := build.EndpointPlacements(model, pools.pools(), total, prefill, decode)
+	// A group is one instance (EndpointGroupPlacements), except under external DP load balancing,
+	// where every rank is its own router-visible instance, placed per rank (EndpointPlacements).
+	place := build.EndpointGroupPlacements
+	if externalDPActive() {
+		place = build.EndpointPlacements
+	}
+	placed, err := place(model, pools.pools(), total, prefill, decode)
 	if err != nil || placed == nil {
 		return nil, err
 	}
@@ -201,7 +299,7 @@ func openKernelPools() *kernelPools {
 		kernelPDOpened = nil
 		return nil
 	}
-	p := &kernelPools{prefill: bp.Prefill, decode: bp.Decode, connector: bp.Connector}
+	p := &kernelPools{prefill: bp.Prefill, decode: bp.Decode, connector: bp.Connector, decodeConnector: bp.DecodeConnector, p2p: bp.P2P}
 	kernelPDOpened = p
 	return p
 }
@@ -235,54 +333,150 @@ func (p *kernelPools) holdsPrefillKV() bool {
 	return p.pools().HoldsPrefillKV()
 }
 
-// handoffPricing returns the run's handoff price and, when contention is on, the demand behind
-// it. Both nil for a colocated run, where contention is refused.
-func (p *kernelPools) handoffPricing(contention bool) (
-	func(int64, cluster.InstanceID, cluster.InstanceID) int64,
-	func(int64, cluster.InstanceID, cluster.InstanceID) cluster.Flow,
-) {
-	price, demand, err := p.pools().HandoffPricing(kernelScenario, contention, runTopology(), blockSizeTokens, fatalf)
+// instanceEndpoint is where each instance's workers sit, in the numbering of its own pool: the
+// node and the rack of its rank's placement, each counted from the pool's lowest (poolOrigin). It is what a decode
+// engine is told about the prefill it pulls from (engine.Request.Peer). Instances are numbered
+// prefill first, then decode (build.RankInPool). Nil for a colocated run (nil receiver).
+func (p *kernelPools) instanceEndpoint() func(cluster.InstanceID) plan.Endpoint {
+	if p == nil {
+		return nil
+	}
+	firstDecode := runTopology().Prefill
+	return func(id cluster.InstanceID) plan.Endpoint {
+		n, err := strconv.Atoi(strings.TrimPrefix(string(id), "instance_"))
+		if err != nil || n < 0 {
+			panic(fmt.Sprintf("instance endpoint: unexpected instance id %q", id))
+		}
+		m := p.prefill
+		if n >= firstDecode {
+			m = p.decode
+		}
+		at := m.GroupPlacementOf(build.RankInPool(string(id), firstDecode))
+		local, err := poolOrigin(m).Local(plan.Endpoint{Node: at.Node, Rack: at.Rack})
+		if err != nil {
+			panic(fmt.Sprintf("instance endpoint: instance %q: %v", id, err))
+		}
+		return local
+	}
+}
+
+// requirePullPricing refuses, before the run starts, a run whose handoffs the cost model could not
+// price: contention in a colocated run, and any prefill-decode pair whose link the fabric states no
+// bandwidth for. Every pair is asked for one block, as the run's first handoff between them would
+// be, so a pair the fabric cannot price is refused here and not by a stopped run.
+func requirePullPricing(p *kernelPools, contention bool) {
+	if p == nil {
+		if contention {
+			logrus.Fatalf("--pd-transfer-contention needs a disaggregated run: " +
+				"pass --prefill-instances and --decode-instances with a P/D scenario")
+		}
+		return
+	}
+	e, err := newTransferEnvironment(p.decode, p.prefill)
 	if err != nil {
-		logrus.Fatalf("%v", err)
+		logrus.Fatalf("scenario %q: %v", kernelScenario, err)
 	}
-	var priceFn func(int64, cluster.InstanceID, cluster.InstanceID) int64
-	var demandFn func(int64, cluster.InstanceID, cluster.InstanceID) cluster.Flow
-	if price != nil {
-		priceFn = func(tokens int64, from, to cluster.InstanceID) int64 { return price(tokens, string(from), string(to)) }
-	}
-	if demand != nil {
-		demandFn = func(tokens int64, from, to cluster.InstanceID) cluster.Flow {
-			// The kernel's demand, as the cluster's link arbiter takes it.
-			d := demand(tokens, string(from), string(to))
-			f := cluster.Flow{Bytes: d.Bytes, FloorNs: d.FloorNs}
-			for _, l := range d.Links {
-				f.Links = append(f.Links, cluster.Link{ID: l.ID, BytesPerSecond: l.BytesPerSecond})
+	top := runTopology()
+	endpoint := p.instanceEndpoint()
+	pl := plan.PoolPlan{Hardware: "pool", Layout: plan.Layout{Tensor: 1, RanksPerNode: 1, Nodes: 1 << 20}}
+	for i := 0; i < top.Prefill; i++ {
+		for j := 0; j < top.Decode; j++ {
+			from, to := cluster.InstanceID(fmt.Sprintf("instance_%d", i)), cluster.InstanceID(fmt.Sprintf("instance_%d", top.Prefill+j))
+			if _, err := e.TransferDemand(pl, plan.Transfer{Tokens: units.Tokens(e.blockSize),
+				From: endpoint(from), To: endpoint(to), Kind: plan.TransferPeer}); err != nil {
+				logrus.Fatalf("scenario %q: a KV handoff from prefill rank %d to decode rank %d: %v", kernelScenario, i, j, err)
 			}
-			return f
 		}
 	}
-	return priceFn, demandFn
 }
 
-// transferTime is the handoff price alone, between the placements of two instances in their
-// pools (the price half of handoffPricing).
-func (p *kernelPools) transferTime() func(int64, cluster.InstanceID, cluster.InstanceID) int64 {
-	price, _ := p.handoffPricing(false)
-	return price
-}
-
-// defaultDPLoadBalancing is vLLM's default DP load-balancing mode, the --dp-load-balancing
-// flag's default (sim.DPLoadBalancingInternal, from blis-vllm compat/dplb).
-const defaultDPLoadBalancing = sim.DPLoadBalancingInternal
-
-// requireDPLoadBalancingMode refuses a --dp-load-balancing value that names no vLLM mode
-// (sim.ValidDPLoadBalancing).
-func requireDPLoadBalancingMode(mode string) {
-	if !sim.ValidDPLoadBalancing(mode) {
-		logrus.Fatalf("--dp-load-balancing must be %s, %s or %s, got %q", sim.DPLoadBalancingInternal,
-			sim.DPLoadBalancingHybrid, sim.DPLoadBalancingExternal, mode)
+// setEngineFrontend gives the engine --renderer-num-workers and --api-server-count, vLLM's
+// API-server settings (blis-schemas does not carry them yet). The engine resolves them into the
+// admission queue its plan states. An engine that takes no such settings is refused. It lives
+// here because this file is the one place the binary reaches the engine's package.
+func setEngineFrontend(eng engine.Engine, version string) error {
+	fe, ok := eng.(coreengine.Frontender)
+	if !ok {
+		// SGLang has no such settings; the flags at their defaults state nothing to refuse.
+		if scenarioEngine.Kind == engineKindSGLang && rendererNumWorkers == 1 && apiServerCount == 0 {
+			return nil
+		}
+		return fmt.Errorf("engine %s does not take API-server settings", version)
 	}
+	// An unstated count is vLLM's default for the balancing mode (serve.py:113-129): the ranks
+	// behind one endpoint, which is every rank of an internal balancer, a node's under hybrid, and
+	// one under external. The engine takes an unstated count as one client, so the host states it
+	// (the vLLM engine api_server_count: "a caller states the count it ran").
+	count := apiServerCount
+	if g, ok := eng.(interface{ EndpointRanks(int) (int, int) }); ok && count == 0 {
+		if _, n := g.EndpointRanks(0); n > 1 {
+			count = n
+		}
+	}
+	if err := fe.SetFrontend(coreengine.Frontend{RendererNumWorkers: rendererNumWorkers, APIServerCount: count}); err != nil {
+		return fmt.Errorf("--renderer-num-workers / --api-server-count: %w", err)
+	}
+	return nil
 }
+
+// placeInstance states where instance index sits, through the engine contract (engine.Place): the
+// engine's factory builds every instance of a pool from the same engine block, so each would state
+// the pool's first node for itself, and a pull's near end would be priced there whichever instance
+// pulls. The node and rack are the instance's endpoint (instanceEndpoint, the one source the
+// cluster also states to a decode engine as its peer). A colocated run is left as built. A
+// disaggregated run whose engine must be placed and cannot be (engine.ErrPlacementUnsupported), or
+// refuses the place (engine.ErrPlacementRejected), is refused by that error and not run on the
+// wrong link.
+func placeInstance(eng engine.Engine, p *kernelPools, index int) error {
+	if p == nil {
+		return nil
+	}
+	m := p.prefill
+	if index >= runTopology().Prefill {
+		m = p.decode
+	}
+	at := p.instanceEndpoint()(cluster.InstanceID(fmt.Sprintf("instance_%d", index)))
+	if err := engine.Place(eng, at, m.EnginePlacement().Nodes); err != nil {
+		return fmt.Errorf("instance_%d: %w", index, err)
+	}
+	return nil
+}
+
+// environmentOf is the Environment of an engine built from the instance configuration c: the
+// kernels of its own pool and, in a disaggregated run, of the pool its pulls read from.
+func (p *kernelPools) environmentOf(c sim.InstanceConfig, colocated *kernelmodel.Model) env.Environment {
+	own, peer := colocated, (*kernelmodel.Model)(nil)
+	if p != nil {
+		switch engineConfigIn(c).LatencyModel {
+		case latencyModel(p.prefill):
+			own, peer = p.prefill, p.prefill
+		case latencyModel(p.decode):
+			own, peer = p.decode, p.prefill
+		}
+	}
+	if own == nil {
+		return nil
+	}
+	e, err := newTransferEnvironment(own, peer)
+	if err != nil {
+		logrus.Fatalf("scenario %q: %v", kernelScenario, err)
+	}
+	if p != nil && own == p.prefill {
+		// A prefill engine pulls from no one (its peer is its own pool), and its WRITEs land in the decode pool.
+		e.across = p.decode
+	}
+	return wrapEnvironment(e)
+}
+
+// wrapEnvironment is the identity; a test sets it to watch every question an engine's host is
+// asked, so that it can show a run and a replay turn each move into a demand through the
+// Environment and through nothing else.
+var wrapEnvironment = func(e env.Environment) env.Environment { return e }
+
+// defaultDPLoadBalancing is vLLM's default DP load-balancing mode, which a pool that states no
+// parallel.data_parallel_load_balancing runs (sim.DPLoadBalancingInternal, defined in
+// sim/dp_modes.go; the engine's balancer is engines/vllm/core/engine/dp.go).
+const defaultDPLoadBalancing = sim.DPLoadBalancingInternal
 
 // adoptFirstPoolEngine takes the run's engine from the first pool's kernel
 // (build.FirstPoolSettingsOf): the caps, pages and pool the kernel priced, so the simulated
@@ -332,11 +526,11 @@ func applyKernelLoRAReservation() {
 	totalKVBlocks = blocks
 }
 
-// prefixHitOf is how the pool's KV cache groups cut a prefix hit (build.PrefixHitOf), with the
-// run's --swa-bounded-replay override. It records the resolution for the results file and logs
-// when the model's layout is not one BLIS maps.
+// prefixHitOf is how the pool's KV cache groups cut a prefix hit (build.PrefixHitOf), from the
+// pool's engine.swa_bounded_replay or its resolution; no flag overrides it (#2037). It records
+// the resolution for the results file and logs when the model's layout is not one BLIS maps.
 func prefixHitOf(what string, m *engineModel) kvPrefixHit {
-	r, warning := build.PrefixHitOf(what, m, swaBoundedReplay.v)
+	r, warning := build.PrefixHitOf(what, m, nil)
 	if warning != "" {
 		logrus.Warnf("%s", warning)
 	}
@@ -356,10 +550,9 @@ func (p *kernelPools) overrides() (prefill, decode poolOverrides) {
 	return poolOverridesOf(p.prefill), poolOverridesOf(p.decode)
 }
 
-// poolOverridesOf is a P/D pool's engine as the cluster takes it: the settings blis-vllm
+// poolOverridesOf is a P/D pool's engine as the cluster takes it: the settings the vLLM engine
 // resolves for the pool (build.PoolSettingsOf), copied into the cluster's per-pool overrides.
-// The pool runs its own engine's scheduling policy unless a flag or policy bundle chose one for
-// the run, which then applies to every pool and is recorded where it departs.
+// The pool runs its own engine's scheduling policy.
 func poolOverridesOf(m *engineModel) poolOverrides {
 	hit := prefixHitOf(string(m.Role())+" pool", m)
 	ps, err := build.PoolSettingsOf(kernelScenario, m, loraReservedBytesForKV, hit, engineKnobFlags())
@@ -374,18 +567,68 @@ func poolOverridesOf(m *engineModel) poolOverrides {
 		MaxNumSeqs: &ps.MaxNumSeqs, MaxNumBatchedTokens: &ps.MaxNumBatchedTokens,
 		PrefixCachingDisabled: &ps.PrefixCachingDisabled, SequenceState: &ps.SequenceState, PrefixHit: &ps.PrefixHit,
 		LongPrefillTokenThreshold: &ps.LongPrefillTokenThreshold, DPLoadBalancing: ps.DPLoadBalancing,
-	}
-	if schedulerSource != "" {
-		recordPolicyOverride("scheduler", string(m.Role()), ps.Policy.Scheduler, scheduler, schedulerSource)
-	} else {
-		o.Scheduler = ps.Policy.Scheduler
-	}
-	if preemptionSource != "" {
-		recordPolicyOverride("preemption_policy", string(m.Role()), ps.Policy.Preemption, preemptionPolicy, preemptionSource)
-	} else {
-		o.PreemptionPolicy = ps.Policy.Preemption
+		Scheduler: ps.Policy.Scheduler, PreemptionPolicy: ps.Policy.Preemption,
 	}
 	return o
+}
+
+// poolsDraftDifferently reports whether the P/D pools state different speculative blocks
+// (build.PoolsDraftDifferently).
+func poolsDraftDifferently(p *kernelPools) bool {
+	if p == nil {
+		return false
+	}
+	different, err := build.PoolsDraftDifferently(p.prefill, p.decode)
+	if err != nil {
+		logrus.Fatalf("%v", err)
+	}
+	return different
+}
+
+// resolvePoolSpeculation resolves each P/D pool's speculation from its own block (resolveSpeculation)
+// and records it in poolSpeculation. It returns the run-wide config, the first drafting pool's,
+// which names the run in the places that state one speculation. The command line's acceptance
+// flags apply to every pool.
+func resolvePoolSpeculation(cmd *cobra.Command, p *kernelPools) speculativeConfig {
+	poolSpeculation = map[string]poolSpeculative{}
+	var run speculativeConfig
+	var have bool
+	for _, pool := range []struct {
+		role string
+		m    *engineModel
+	}{{"prefill", p.prefill}, {"decode", p.decode}} {
+		d, err := build.PoolDrafting(pool.m)
+		if err != nil {
+			logrus.Fatalf("%v", err)
+		}
+		var c speculativeConfig
+		var rec *sim.AcceptanceRecord
+		if !d.Drafts() {
+			// A pool that drafts nothing takes no acceptance (the other pool's selectors and
+			// length are not refused for it).
+			c = speculativeConfigOf(0, 0, d.Method)
+		} else {
+			c, rec = resolveSpeculation(cmd, pool.m, d.Tokens, d.Method, " in the "+pool.role+" pool")
+		}
+		poolSpeculation[pool.role] = poolSpeculative{Config: c, Record: rec}
+		if !have && c.IsEnabled() {
+			run, have = c, true
+		}
+	}
+	if !have {
+		return poolSpeculation["prefill"].Config
+	}
+	return run
+}
+
+// adoptPoolSpeculation puts each pool's own speculation on its overrides when the pools draft
+// differently; a no-op otherwise, so same-config pools and colocated runs are unchanged.
+func adoptPoolSpeculation(prefill, decode *poolOverrides) {
+	if poolSpeculation == nil {
+		return
+	}
+	pre, dec := poolSpeculation["prefill"].Config, poolSpeculation["decode"].Config
+	prefill.Speculative, decode.Speculative = &pre, &dec
 }
 
 // rankInPool is an instance's rank within its pool (build.RankInPool).
@@ -393,18 +636,118 @@ func rankInPool(id cluster.InstanceID, firstDecode int) int {
 	return build.RankInPool(string(id), firstDecode)
 }
 
-// requireKernelCapacity refuses a run whose instances do not fit the scenario's pools
-// (build.RequireCapacity). Called once the instance counts are final.
+// requireKernelCapacity refuses a run whose instances do not fit the scenario's pools. Called
+// once the instance counts are final. The host runs a data-parallel group as one instance
+// (build.RequireGroupCapacity: a pool holds whole dp x pp x tp groups), except under external DP
+// load balancing, where every rank is its own router-visible instance (build.RequireCapacity: a
+// pool holds whole ranks).
 func requireKernelCapacity(p *kernelPools) {
-	if err := build.RequireCapacity(kernelScenario, kernelOpened, p.pools(), runTopology()); err != nil {
+	check := build.RequireGroupCapacity
+	if externalDPActive() {
+		check = build.RequireCapacity
+	}
+	if err := check(kernelScenario, kernelOpened, p.pools(), runTopology()); err != nil {
 		logrus.Fatalf("%v", err)
 	}
 }
 
+// externalDP reports the data-parallel width to expose per rank under external load balancing and
+// whether external balancing is active (inference-sim#2699). A colocated run is governed by the
+// run-wide mode. A disaggregated (P/D) run resolves each pool's mode on its own: the run-wide
+// dpLoadBalancing is the flag's value, which for a P/D run RunEngineKnobs leaves at the default
+// (internal) whatever the pools state (engines/vllm/core/build/policy.go), so it cannot be trusted
+// here -- reading it is what made a P/D external deployment build collapsed-internal while the
+// Result reported external.
+//
+// External DP is driven for a colocated deployment and for a disaggregated (P/D) one: each rank is
+// a router-visible endpoint, the shared group steps through the sim leader/member path, and a
+// remote-prefilled decode sub-request completes on its rank through the leader/member split. A P/D
+// deployment must run external at the same data-parallel width on both pools; a mixed-mode or
+// mixed-width disaggregated deployment is refused (not run silently as one collapsed instance), its
+// per-pool handling not driven yet.
+func externalDP() (dp int, active bool) {
+	if kernelPDOpened == nil {
+		if dataParallelism > 1 && dpLoadBalancing == sim.DPLoadBalancingExternal {
+			return dataParallelism, true
+		}
+		return 0, false
+	}
+	pExt, pDP := poolExternalDP(kernelPDOpened.prefill)
+	dExt, dDP := poolExternalDP(kernelPDOpened.decode)
+	if !pExt && !dExt {
+		return 0, false
+	}
+	bothExternalSameWidth := pExt && dExt && pDP == dDP && pDP > 1
+	if !bothExternalSameWidth {
+		logrus.Fatalf("scenario %q: external data-parallel load balancing on a disaggregated deployment needs both pools "+
+			"external at the same data-parallel width; got prefill external=%v/dp%d, decode external=%v/dp%d",
+			kernelScenario, pExt, pDP, dExt, dDP)
+	}
+	return pDP, true
+}
+
+// poolExternalDP is a P/D pool's data-parallel width and whether it resolves to external balancing,
+// from the pool's own kernel model (its stated mode, resolved as vLLM resolves it -- a dp_local=1
+// hybrid resolves to external). A pool that is not a data-parallel group (dp <= 1) is not external.
+func poolExternalDP(m *engineModel) (external bool, dp int) {
+	dp = m.DataParallelWidth()
+	if dp <= 1 {
+		return false, dp
+	}
+	runs := m.ResolveDPLoadBalancing(m.Kernel().Deployment().Parallel)
+	return runs == deployment.DPLBExternal, dp
+}
+
+// externalDPActive reports whether the run drives a data-parallel group under external load
+// balancing: each rank is its own router-visible endpoint (inference-sim#2699).
+func externalDPActive() bool {
+	_, active := externalDP()
+	return active
+}
+
+// effectiveDPLoadBalancing is the DeploymentConfig.DPLoadBalancing the run sets: external when the
+// run drives external balancing (so the cluster's DPEachRankIsAnEndpoint check and the shared-group
+// JoinGroup fire), else the run-wide mode. The run-wide dpLoadBalancing is the flag default for a
+// P/D run and so is internal even when the pools state external; externalDPActive resolves the mode
+// per pool, so this reflects it.
+func effectiveDPLoadBalancing() string {
+	if externalDPActive() {
+		return sim.DPLoadBalancingExternal
+	}
+	return dpLoadBalancing
+}
+
+// externalDPLockstepRanks is the DeploymentConfig.DPLockstepRanks the run sets: the DP width under
+// external balancing (so the cluster groups each run of that many instances into one shared-group
+// replica), and 0 otherwise (a group is one collapsed instance, as before).
+func externalDPLockstepRanks() int {
+	dp, active := externalDP()
+	if active {
+		return dp
+	}
+	return 0
+}
+
+// scaleInstanceCountsForExternalDP multiplies the run's instance counts by the DP width when the
+// run drives external DP load balancing: every rank of a group becomes its own instance. A no-op
+// otherwise. Called once the group counts are final and before the capacity check reads them.
+// External balancing requires every pool's data-parallel width to match (externalDP), so one
+// width scales every pool's count alike.
+func scaleInstanceCountsForExternalDP() {
+	dp, active := externalDP()
+	if !active {
+		return
+	}
+	numInstances *= dp
+	prefillInstances *= dp
+	decodeInstances *= dp
+	prefillDecodeInstances *= dp
+	encodeInstances *= dp
+}
+
 // offloadPricing is what the engine's offload pricing reads from the run.
 func offloadPricing() build.OffloadPricing {
-	return build.OffloadPricing{BlockSizeTokens: blockSizeTokens, KVCPUBlocks: kvCPUBlocks,
-		MaxNumBatchedTokens: maxNumBatchedTokens}
+	return build.OffloadPricing{BlockSizeTokens: blockSizeTokens, MaxNumBatchedTokens: maxNumBatchedTokens}
 }
 
 // sizeOffloadBlocks records the kernel's per-rank bytes of one GPU block on an enabled offload
@@ -417,29 +760,65 @@ func sizeOffloadBlocks(cfg *kvOffloadConfig, keepStated bool) {
 }
 
 // applyKernelOffloadPricing has the kernel price every KV-offload transfer of a colocated
-// run (build.PriceColocatedOffload). It returns the legacy per-block charge. Shared by run and
-// replay.
-func applyKernelOffloadPricing(cfg *kvOffloadConfig) int64 {
-	ticks, err := build.PriceColocatedOffload(kernelOpened, cfg, offloadPricing(), fatalf)
-	if err != nil {
+// run (build.PriceColocatedOffload). Shared by run and replay. The run has no legacy CPU tier
+// (the scenario's offload block states the tiers), so there is no per-block charge to keep.
+func applyKernelOffloadPricing(cfg *kvOffloadConfig) {
+	if _, err := build.PriceColocatedOffload(kernelOpened, cfg, offloadPricing(), fatalf); err != nil {
 		logrus.Fatalf("%v", err)
 	}
-	return ticks
 }
 
-// applyOffload prices the run's KV offload once per pool, each by that pool's own kernel
-// (build.Pools.PriceOffload), and records it on the pool's overrides. No-op when the run
-// offloads nothing.
-func (p *kernelPools) applyOffload(cfg kvOffloadConfig, prefill, decode *poolOverrides) {
-	pre, dec, ok, err := p.pools().PriceOffload(kernelScenario, cfg, offloadPricing(), runTopology(), fatalf)
+// applyOffload prices each pool's KV offload by that pool's own kernel
+// (build.Pools.PriceOffloadPools), and records it on the pool's overrides: a pool with no offload
+// gets the inert configuration, not the run's. No-op when neither pool offloads.
+func (p *kernelPools) applyOffload(prefillCfg, decodeCfg kvOffloadConfig, prefill, decode *poolOverrides) {
+	pre, dec, ok, err := p.pools().PriceOffloadPools(kernelScenario, prefillCfg, decodeCfg, offloadPricing(), runTopology(), fatalf)
 	if err != nil {
 		logrus.Fatalf("%v", err)
 	}
 	if !ok {
 		return
 	}
-	prefill.KVOffload, prefill.KVTransferTicksPerBlock = &pre.Config, &pre.TicksPerBlock
-	decode.KVOffload, decode.KVTransferTicksPerBlock = &dec.Config, &dec.TicksPerBlock
+	prefill.KVOffload, decode.KVOffload = &pre.Config, &dec.Config
+}
+
+// takePDTopologyFromPools sets the run's instance counts from the scenario's pools when the command
+// line states no topology: a disaggregated scenario names a prefill pool and a decode pool, and the
+// instances a pool holds are its layout's groups the pool's nodes fit (the same count the run would
+// be refused above), so the scenario alone states how many of each the deployment ran
+// (inference-sim#2126). Any topology flag, --num-instances included, keeps the command line's word:
+// the counts are then the flags' and the existing checks apply to them. It reports whether it set
+// the counts, which the caller records as the run's P/D topology.
+func takePDTopologyFromPools(cmd *cobra.Command, a build.Adopted) (bool, error) {
+	if !a.Disaggregated || kernelScenario == "" || cmd.Flags().Changed("num-instances") ||
+		prefillInstances != 0 || decodeInstances != 0 || prefillDecodeInstances != 0 || encodeInstances != 0 {
+		return false, nil
+	}
+	repos := kernelmodel.Repos{Scenarios: kernelScenarioDir, Data: mustRunData()}
+	count := func(role deployment.Role) (int, error) {
+		m, err := kernelmodel.OpenRole(kernelScenario, repos, role)
+		if err != nil {
+			return 0, fmt.Errorf("the scenario's %s pool: %w", role, err)
+		}
+		// A group is one instance (build.RequireGroupCapacity).
+		n := m.GroupCapacity()
+		if n < 1 {
+			return 0, fmt.Errorf("the scenario's %s pool holds no instance at its layout (%v); give it the nodes its layout needs",
+				role, m.GroupLayoutError())
+		}
+		return n, nil
+	}
+	p, err := count(deployment.RolePrefill)
+	if err != nil {
+		return false, err
+	}
+	d, err := count(deployment.RoleDecode)
+	if err != nil {
+		return false, err
+	}
+	prefillInstances, decodeInstances, numInstances = p, d, p+d
+	logrus.Warnf("P/D topology taken from the scenario's pools: %d prefill and %d decode instance(s)", p, d)
+	return true, nil
 }
 
 // adoptInputs are the scenario and roots the command line names, handed over unread, with the
@@ -467,6 +846,19 @@ func openModel() (*kernelmodel.Model, error) {
 		return nil, err
 	}
 	return build.OpenModel(kernelScenario, kernelScenarioDir, data)
+}
+
+// openChipModel opens the pool of the scenario file name in dir and sizes it, so a chip the
+// scenario cannot run on is refused when the model is opened (a node pool's variant).
+func openChipModel(name, dir string) (*engineModel, error) {
+	m, err := build.OpenModel(name, dir, mustRunData())
+	if err != nil {
+		return nil, err
+	}
+	if _, err := m.SettingsCheckedByGroups(); err != nil {
+		return nil, fmt.Errorf("the scenario does not run on this chip: %w", err)
+	}
+	return m, nil
 }
 
 // expertModelConfig is the engine's model configuration as the scenario's graph states it: its
@@ -530,6 +922,9 @@ func acceptanceOverridesOf(fl *pflag.FlagSet, k int) kernelmodel.AcceptanceOverr
 		l := speculativeAcceptanceLength
 		cli = &acceptance.Value{NumSpecTokens: k, AcceptanceLength: &l, Source: "--" + build.AcceptanceLengthFlag}
 	}
+	if cli != nil {
+		cli.Realisation = acceptance.Realisation(speculativeRealisation)
+	}
 	var terms *acceptance.Workload
 	if workloadAcceptance != nil || fl.Changed(build.AcceptanceThinkingFlag) || fl.Changed(build.AcceptanceCategoryFlag) {
 		var w acceptance.Workload
@@ -549,14 +944,6 @@ func acceptanceOverridesOf(fl *pflag.FlagSet, k int) kernelmodel.AcceptanceOverr
 
 // currentRoutingOverridesOf is the routing layer the pools will open with.
 func currentRoutingOverridesOf() routingOverrides { return kernelmodel.CurrentRoutingOverrides() }
-
-// checkPolicyNames refuses a scheduler or preemption policy the engine does not run
-// (build.CheckPolicyNames), at the CLI boundary.
-func checkPolicyNames(scheduler, preemption string) {
-	if err := build.CheckPolicyNames(scheduler, preemption); err != nil {
-		logrus.Fatalf("%v", err)
-	}
-}
 
 // resolveLoRAConfig assembles the run's LoRA configuration (build.ResolveLoRAConfig) from
 // defaults.yaml's cost coefficients, the optional --lora-config file and the scalar --lora-*
@@ -593,8 +980,7 @@ func resolveLoRAConfig(cmd *cobra.Command) loraConfig {
 // batchConfigFromCLI is the run's batch configuration, the part of engineConfigFor's the
 // prefix-caching toggle reaches (build.BatchConfigOf).
 func batchConfigFromCLI() batchConfig {
-	return build.BatchConfigOf(engineSettings(modelConfig{}, 1, kvOffloadConfig{}, 0, loraConfig{},
-		speculativeConfig{}))
+	return build.BatchConfigOf(engineSettings(modelConfig{}, 1, kvOffloadConfig{}, loraConfig{}, speculativeConfig{}))
 }
 
 // engineConfigFor is the engine's configuration for this run or replay (build.EngineConfigOf),
@@ -602,8 +988,8 @@ func batchConfigFromCLI() batchConfig {
 // commands assemble it (INV-13). dp is the scenario's data parallelism.
 // It resolves the speculative configuration, which records the acceptance for the results file.
 func engineConfigFor(cmd *cobra.Command, m modelConfig, dp int, offload kvOffloadConfig,
-	cpuTierTicks int64, lora loraConfig) build.EngineConfig {
-	return build.EngineConfigOf(engineSettings(m, dp, offload, cpuTierTicks, lora, resolveSpeculativeConfig(cmd)))
+	lora loraConfig) build.EngineConfig {
+	return build.EngineConfigOf(engineSettings(m, dp, offload, lora, resolveSpeculativeConfig(cmd)))
 }
 
 // engineConfigOfRun is the run's engine configuration both commands build every instance's
@@ -635,7 +1021,7 @@ func engineConfigOfRun(ec build.EngineConfig, horizon, seed int64, latency laten
 // which the engine factory opens again (engineConfigIn).
 func instanceConfigOf(c engineConfig) sim.InstanceConfig {
 	return sim.InstanceConfig{Horizon: c.Horizon, Seed: c.Seed, GPU: c.GPU, TP: c.TP, MaxNumSeqs: c.MaxNumSeqs,
-		Model: c.Model, BlockSizeTokens: c.BlockSizeTokens, Frontend: frontendOf(c.Frontend), Engine: c}
+		Model: c.Model, BlockSizeTokens: c.BlockSizeTokens, Engine: c}
 }
 
 // engineConfigIn is the engine configuration an instance configuration holds, with the host's
@@ -651,17 +1037,109 @@ func engineConfigIn(c sim.InstanceConfig) engineConfig {
 }
 
 // hostOverheads sets a driver's host work from the latency model that prices the instance's
-// engine: the post-decode and per-token output overheads, and each request's queueing time,
-// which the kernel prices from the prompt's length alone (its admission overhead).
+// engine: the post-decode and per-token output overheads. A request's admission time is not
+// here: the driver asks the Environment what the request demands of the engine's admission queue.
 func hostOverheads(dcfg *sim.EngineDriverConfig, m latencyModel) {
 	if m == nil {
 		return
 	}
 	dcfg.PostDecodeFixedOverhead = m.PostDecodeFixedOverhead()
 	dcfg.OutputTokenProcessingTime = m.OutputTokenProcessingTime()
-	dcfg.QueueingTime = func(req *sim.Request) int64 {
-		return m.QueueingTime(&cengine.Request{InputTokens: make([]cengine.TokenID, req.InputLen())})
+}
+
+// streamIntervalOf is the pool's engine.stream_interval, how many tokens the API server holds
+// before streaming them to the client (vllm/config/scheduler.py:213@5df63a72), which the driver
+// applies to the delivery of tokens. Zero, unstated, is vLLM's default of 1. A negative value never
+// gets here: the scenario's validation refuses it. A model that is not the engine's own reports
+// none.
+func streamIntervalOf(m latencyModel) (int, error) {
+	km, ok := m.(*engineModel)
+	if !ok {
+		return 0, nil
 	}
+	e, err := km.Engine()
+	if err != nil {
+		return 0, fmt.Errorf("reading the pool's engine settings: %w", err)
+	}
+	return e.StreamInterval, nil
+}
+
+// Result closeness data (G1): the engine's resolutions, labelled by pool. This reads the pool
+// models, so it is here at the build site.
+
+// engineResolutions is the Result's resolutions: for each pool, the engine's own value of each
+// setting the cost model resolves beside the host's, labelled with the pool (result.PoolLabels
+// of the run's deployment) and sorted by setting, then pool.
+func engineResolutions(models []*engineModel, dep deployment.Deployment) ([]result.Resolution, error) {
+	if scenarioEngine.Kind == engineKindSGLang {
+		return sglangResolutions(dep), nil
+	}
+	if len(models) == 0 {
+		return nil, nil
+	}
+	indices, err := build.PoolIndices(kernelScenario, kernelmodel.Repos{Scenarios: kernelScenarioDir, Data: mustRunData()})
+	if err != nil {
+		return nil, err
+	}
+	labels := result.PoolLabels(dep)
+	var out []result.Resolution
+	for _, m := range models {
+		out = append(out, result.ResolutionsOfPool(m.Kernel().Resolved(), labels[indices[m.Role()]])...)
+	}
+	result.SortResolutions(out)
+	return out, nil
+}
+
+// poolMemoryOf is the breakdown of the opened pool m, with loraReserved bytes of the replica's
+// HBM set aside for adapters (sharded over its tensor-parallel GPUs, as the KV budget does)
+// and kvBlocks the blocks its instances were built with (0 when none is known). It reads the
+// kernel's own figures, the ones the KV budget was derived from, so the breakdown cannot
+// disagree with the pool. It reads the pool model, so it is here at the build site.
+func poolMemoryOf(m *engineModel, loraReserved, kvBlocks int64) (poolMemory, error) {
+	mem, err := m.KVMemory()
+	if err != nil {
+		return poolMemory{}, err
+	}
+	fixed := m.Kernel().FixedBytes()
+	e, engErr := m.Engine()
+	var loraPerGPU int64
+	// When kv_cache_memory_bytes is stated, the engine skips profiling and does not take the
+	// static LoRA reservation from the KV budget (kernelmodel.Model.KVMemory).
+	if engErr != nil || e.KVCacheMemoryBytes == nil {
+		loraPerGPU = loraReserved / int64(m.Kernel().Resolved().TensorParallel())
+	}
+	out := poolMemory{
+		PerGPU: memoryBytes{
+			DeviceTotal:      mem.DeviceBytes,
+			Budget:           mem.BudgetBytes,
+			Weights:          fixed.Weights,
+			ActivationPeak:   fixed.ActivationPeak,
+			CUDAGraph:        fixed.CUDAGraph,
+			EPLBRedundant:    fixed.EPLBRedundant,
+			CommBuffers:      fixed.CommBuffers,
+			NonTorchInBudget: fixed.NonTorchInBudget,
+			EngineBuffers:    fixed.EngineBuffers,
+			LoRAReserved:     loraPerGPU,
+			KVPool:           mem.AllocatableBytes - loraPerGPU,
+		},
+		// The engine takes the whole fixed occupancy from the budget, or all of it but the
+		// graphs when vLLM's profiler does not estimate them; the bytes it left say which.
+		CUDAGraphInBudget: mem.BudgetBytes-mem.AllocatableBytes == mem.FixedBytes,
+		GPUsPerReplica:    m.WorldSize(),
+		KVBlocks:          kvBlocks,
+	}
+	if engErr == nil {
+		out.BlockSizeTokens = int64(e.BlockSize)
+	}
+	if b, err := m.KVBudgetReserving(loraReserved); err == nil {
+		out.KVBytesPerBlock = b.PerBlockBytes
+		out.NumGPUBlocks = b.PerRankBlocks
+	}
+	if m.PipelineStages() == 1 {
+		r := out.PerGPU.scaled(int64(out.GPUsPerReplica))
+		out.PerReplica = &r
+	}
+	return out, nil
 }
 
 // provenanceOf is a pool's kernel evidence as the host's report records it, field for field.
@@ -675,16 +1153,14 @@ func provenanceOf(p cengine.KernelPoolProvenance) sim.KernelPoolProvenance {
 			out.SkippedRuleFindings[i] = sim.RuleFinding(f)
 		}
 	}
+	for _, s := range p.Substitutions {
+		out.Substitutions = append(out.Substitutions, sim.Substitution(s))
+	}
 	if p.Routing != nil {
 		r := sim.RoutingRecord(*p.Routing)
 		out.Routing = &r
 	}
 	return out
-}
-
-// frontendOf is the engine's front-end configuration as the host's render stage takes it.
-func frontendOf(f cengine.FrontendConfig) sim.FrontendConfig {
-	return sim.FrontendConfig{APIServerCount: f.APIServerCount, RendererNumWorkers: f.RendererNumWorkers}
 }
 
 // rolesOf is a disaggregated deployment's per-role instance configurations: each P/D pool's own
@@ -712,12 +1188,11 @@ func rolesOf(global engineConfig, prefill, decode poolOverrides) cluster.PoolRol
 }
 
 // engineSettings gathers the run's resolved engine settings, unread, for build.EngineConfigOf.
-func engineSettings(m modelConfig, perRankDP int, offload kvOffloadConfig, cpuTierTicks int64,
+func engineSettings(m modelConfig, perRankDP int, offload kvOffloadConfig,
 	lora loraConfig, spec speculativeConfig) build.EngineSettings {
 	return build.EngineSettings{
-		TotalKVBlocks: totalKVBlocks, BlockSizeTokens: blockSizeTokens, KVCPUBlocks: kvCPUBlocks,
-		KVOffloadThreshold: kvOffloadThreshold, KVTransferBandwidth: kvTransferBandwidth,
-		KVTransferBaseLatency: kvTransferBaseLatency, KVOffload: offload, KVTransferTicksPerBlock: cpuTierTicks,
+		TotalKVBlocks: totalKVBlocks, BlockSizeTokens: blockSizeTokens,
+		KVOffload:     offload,
 		SequenceState: sequenceState, PrefixHit: prefixHit,
 		MaxNumSeqs: maxNumSeqs, MaxNumBatchedTokens: maxNumBatchedTokens,
 		LongPrefillTokenThreshold: longPrefillTokenThreshold, PrefixCachingDisabled: noEnablePrefixCaching,
@@ -760,6 +1235,15 @@ func adapterRegistryOf(cfg loraConfig) workload.AdapterRegistry {
 	return r
 }
 
+// adapterIDsOf lists the LoRA adapter IDs a run declares, in declaration order.
+func adapterIDsOf(cfg loraConfig) []string {
+	ids := make([]string, len(cfg.Adapters))
+	for i, a := range cfg.Adapters {
+		ids[i] = a.ID
+	}
+	return ids
+}
+
 // offloadRecord and offloadTierRecord are a trace header's record of the KV-offload config,
 // in the engine's terms (build.OffloadRecord).
 type (
@@ -772,38 +1256,53 @@ type (
 func kvOffloadOfRecord(r *offloadRecord) kvOffloadConfig { return build.KVOffloadOfRecord(r) }
 
 // reconcileReplayKVOffload is replay's KV-offload config: the trace header's, authoritative
-// (BC-G6), reconciled with the scenario's offload block and --kv-offload-config, which may
-// only restate it (build.ReconcileReplayKVOffload); fatal on a conflict or an unreproducible
-// record. allowFlagAdd is for a converted trace or an agentic replay, which record no BLIS
-// deployment (replayRecordsDeployment).
-func reconcileReplayKVOffload(cmd *cobra.Command, headerBlock *workload.TraceKVOffloadConfig, allowFlagAdd bool) kvOffloadConfig {
-	// The scenario's offload block is a source on replay as on run: it and the flag resolve
-	// together (resolveKVOffloadConfig), and the result must match the header.
-	flagChanged := cmd.Flags().Changed("kv-offload-config") || scenarioOffload != nil
-	var flagCfg kvOffloadConfig
-	if flagChanged {
-		// resolveKVOffloadConfig itself logrus.Fatalf's on a malformed flag file.
-		flagCfg = resolveKVOffloadConfig(cmd)
+// (BC-G6), reconciled with the scenario's offload block, which may only restate it
+// (build.ReconcileReplayKVOffload); fatal on a conflict or an unreproducible record.
+// allowScenarioAdd is for a converted trace or an agentic replay, which record no BLIS
+// deployment (replayRecordsDeployment), so the scenario's block states their tiers.
+func reconcileReplayKVOffload(headerBlock *workload.TraceKVOffloadConfig, allowScenarioAdd bool) kvOffloadConfig {
+	return reconcileReplayBlock(headerBlock, scenarioOffload, allowScenarioAdd)
+}
+
+// reconcileReplayDecodeKVOffload is the same for the decode pool of a P/D replay. The trace header
+// records one offload block, which both pools ran (a run whose pools offload differently writes no
+// trace, refuseUnrecordableOffload), so the decode pool is reconciled against the same record.
+func reconcileReplayDecodeKVOffload(headerBlock *workload.TraceKVOffloadConfig, allowScenarioAdd bool) kvOffloadConfig {
+	return reconcileReplayBlock(headerBlock, scenarioDecodeOffload, allowScenarioAdd)
+}
+
+func reconcileReplayBlock(headerBlock *workload.TraceKVOffloadConfig, scenario *deployment.Offload, allowScenarioAdd bool) kvOffloadConfig {
+	// The scenario's offload block is a source on replay as on run (resolveKVOffloadConfig),
+	// and the result must match the header.
+	stated := scenario != nil
+	var scenarioCfg kvOffloadConfig
+	if stated {
+		// resolveOffloadBlock itself logrus.Fatalf's on a block the engine refuses.
+		scenarioCfg = resolveOffloadBlock(scenario)
 	}
-	cfg, err := resolveReplayKVOffload(headerBlock, flagChanged, flagCfg, allowFlagAdd)
+	cfg, err := resolveReplayKVOffload(headerBlock, stated, scenarioCfg, allowScenarioAdd)
 	if err != nil {
 		logrus.Fatalf("%v", err)
 	}
 	return cfg
 }
 
-// resolveReplayKVOffload is reconcileReplayKVOffload's error-returning core, over the trace
-// header's record (build.ReconcileReplayKVOffload).
-func resolveReplayKVOffload(headerBlock *workload.TraceKVOffloadConfig, flagChanged bool, flagCfg kvOffloadConfig, allowFlagAdd bool) (kvOffloadConfig, error) {
-	return build.ReconcileReplayKVOffload(headerToSimOffload(headerBlock), flagChanged, flagCfg, allowFlagAdd)
+// refuseUnrecordableOffload refuses to write a trace of a P/D run whose pools run different
+// offload: the trace header records one offload block, so a replay could not rebuild the run
+// (INV-13, never silent degradation). A run that writes no trace is unaffected.
+func refuseUnrecordableOffload(prefill, decode kvOffloadConfig) error {
+	if reflect.DeepEqual(prefill, decode) {
+		return nil
+	}
+	return fmt.Errorf("the prefill and decode pools run different KV offload, which a trace header cannot record " +
+		"(it holds one offload block, so a replay could not rebuild the run); run without --trace-output, or give both pools " +
+		"the same offload")
 }
 
-// requireOneOffloadModel refuses the offload chain together with --kv-cpu-blocks (#1590 H1;
-// build.RequireOneOffloadModel), fatal at the CLI boundary.
-func requireOneOffloadModel(offloadEnabled bool, onReplay bool) {
-	if err := build.RequireOneOffloadModel(offloadEnabled, kvCPUBlocks, onReplay); err != nil {
-		logrus.Fatalf("%v", err)
-	}
+// resolveReplayKVOffload is reconcileReplayKVOffload's error-returning core, over the trace
+// header's record (build.ReconcileReplayKVOffload).
+func resolveReplayKVOffload(headerBlock *workload.TraceKVOffloadConfig, stated bool, scenarioCfg kvOffloadConfig, allowScenarioAdd bool) (kvOffloadConfig, error) {
+	return build.ReconcileReplayKVOffload(headerToSimOffload(headerBlock), stated, scenarioCfg, allowScenarioAdd)
 }
 
 // frontendConfigFromCLI is the engine's front-end config from --renderer-num-workers and
@@ -817,19 +1316,8 @@ func frontendConfigFromCLI() cengine.FrontendConfig {
 	return c
 }
 
-// groupFrontendConfigFromCLI is frontendConfigFromCLI for one endpoint whose engine is a whole
-// data-parallel group of dp ranks (a contract-built release): vLLM's internal balancer defaults
-// its API servers to one per rank (api_server_count = data_parallel_size,
-// vllm/entrypoints/cli/serve.py:123-130@5df63a72), as the compatibility path's DP replica
-// renders (sim.ReplicaAPIServers). A stated --api-server-count is kept.
-func groupFrontendConfigFromCLI(dp int) sim.FrontendConfig {
-	c := frontendOf(frontendConfigFromCLI())
-	c.APIServerCount = sim.ReplicaAPIServers(c.APIServerCount, max(dp, 1))
-	return c
-}
-
 // registerContractEngines registers the engine kind a contract-built release is built by:
-// blis-vllm's translated v0.32.0 engine, with the latency kernel's step pricing and KV sizing
+// the vLLM engine's translated v0.33.0 engine, with the latency kernel's step pricing and KV sizing
 // (its Register). It is the one place this binary links an engine the contract reaches;
 // later calls are no-ops.
 func registerContractEngines() { coreengine.Register() }
@@ -837,7 +1325,11 @@ func registerContractEngines() { coreengine.Register() }
 // EngineReleases are the upstream engine releases this binary runs, one per kind, as each
 // engine module records its own (for vLLM, blisvllm.Upstream). stack.json lists them (LIF-6).
 func EngineReleases() []stack.Upstream {
-	return []stack.Upstream{{Kind: blisvllm.Kind, Version: blisvllm.Upstream.Version, Commit: blisvllm.Upstream.Commit}}
+	sk, sv, sc := sglangEngineRelease()
+	return []stack.Upstream{
+		{Kind: sk, Version: sv, Commit: sc},
+		{Kind: blisvllm.Kind, Version: blisvllm.Upstream.Version, Commit: blisvllm.Upstream.Commit},
+	}
 }
 
 // contractRoots are the roots the engine factory reads beside the run's Data: the scenario
@@ -849,12 +1341,48 @@ func contractRoots(scenarioPath string) map[string]string {
 	return map[string]string{coreengine.RootScenario: scenarioPath}
 }
 
+// dpRankViews exposes a built external data-parallel group as one engine.Engine per rank — the
+// per-endpoint views the router sees under external load balancing (inference-sim#2699, H3),
+// through the engine module's host facade (vllmengine.DPRankViews). It reports false for any engine
+// that is not such a shared group, so the caller keeps its single collapsed instance. cmd reaches
+// the view engine only through engine.Engine and the facade, never the engine's core/vllm or
+// dprankview packages (the reach-the-engine-only-through-the-contract boundary).
+func dpRankViews(eng engine.Engine) ([]engine.Engine, bool) {
+	return coreengine.DPRankViews(eng)
+}
+
 // newContractEngine builds one engine from spec over the run's opened data. Every engine of a
 // run is built through here with the same Data, so the run has one selected-entry report and
 // the data is opened once, not once for each build. A variable so a test can count the builds
 // and the Data each was handed.
 var newContractEngine = func(spec engine.Spec, data *load.Data) (engine.Engine, error) {
+	if spec.Kind == engineKindSGLang {
+		return newSGLangEngine(spec, data)
+	}
 	return coreengine.New(coreengine.Input{Spec: spec, Data: data})
+}
+
+// engineFieldList is the field list of the engine the scenario at scenarioPath names, as that
+// engine reports it through engine.Engine.Fields (design section 7, X19). The engine is built the
+// way a run builds its first pool's, over data, so the list is the one the run's engine would
+// report; this binary holds no list of its own. The contract has no way to ask a kind for its
+// list without building an engine, so a scenario is the input.
+func engineFieldList(scenarioPath string, data *load.Data, seed int64) (fields.FieldList, error) {
+	sel, err := selectEngine(scenarioPath)
+	if err != nil {
+		return fields.FieldList{}, err
+	}
+	registerContractEngines()
+	eng, err := newContractEngine(engine.Spec{
+		Kind:            sel.Kind,
+		UpstreamVersion: sel.Version,
+		Roots:           contractRoots(scenarioPath),
+		Seed:            seed,
+	}, data)
+	if err != nil {
+		return fields.FieldList{}, fmt.Errorf("scenario %s: engine %s: %w", scenarioPath, sel, err)
+	}
+	return eng.Fields(), nil
 }
 
 // Moved from sim/cluster/resolve.go at 739a519b, when the engine's configuration left the host
@@ -888,11 +1416,10 @@ type poolOverrides struct {
 	MaxNumBatchedTokens   *int64
 	PrefixCachingDisabled *bool
 
-	// KVOffload and KVTransferTicksPerBlock are the pool's own KV offload (nil = use global):
-	// the run's one tier description, sized by the pool's bytes per block and priced by its
-	// own kernel, since pools of different widths hold different bytes per block.
-	KVOffload               *kvOffloadConfig
-	KVTransferTicksPerBlock *int64
+	// KVOffload is the pool's own KV offload (nil = use global): the run's one tier
+	// description, sized by the pool's bytes per block and priced by its own kernel, since
+	// pools of different widths hold different bytes per block.
+	KVOffload *kvOffloadConfig
 	// SequenceState is the pool's bounded per-sequence state (nil = use global): pools of
 	// different widths hold different state per sequence and per block (#1941).
 	SequenceState *kvSequenceState
@@ -906,10 +1433,15 @@ type poolOverrides struct {
 	PreemptionPolicy string
 
 	// LongPrefillTokenThreshold is the pool engine's long_prefill_token_threshold (nil = use
-	// global; blis-schemas#75), and DPLoadBalancing its data_parallel_load_balancing mode
+	// global; https://github.com/inference-sim/blis-schemas/issues/75), and DPLoadBalancing its data_parallel_load_balancing mode
 	// ("" = use global; #76): vLLM sets both per engine, so prefill and decode pools may differ.
 	LongPrefillTokenThreshold *int64
 	DPLoadBalancing           string
+
+	// Speculative is the pool's own speculative configuration (nil = use global): vLLM takes each
+	// server's speculative_config, and the P/D connector's fingerprint carries none of its fields,
+	// so the prefill and decode pools may draft differently (inference-sim#2125).
+	Speculative *speculativeConfig
 }
 
 // Validate checks that non-nil pointer fields satisfy their constraints (R3).
@@ -932,9 +1464,6 @@ func (o poolOverrides) Validate(name string) error {
 	if o.MaxNumBatchedTokens != nil && *o.MaxNumBatchedTokens <= 0 {
 		return fmt.Errorf("%s: poolOverrides.MaxNumBatchedTokens must be > 0 when set, got %d", name, *o.MaxNumBatchedTokens)
 	}
-	if o.KVTransferTicksPerBlock != nil && *o.KVTransferTicksPerBlock < 0 {
-		return fmt.Errorf("%s: poolOverrides.KVTransferTicksPerBlock must be >= 0 when set, got %d", name, *o.KVTransferTicksPerBlock)
-	}
 	if o.SequenceState != nil && (o.SequenceState.Hold == nil) != (o.SequenceState.Gate == nil) {
 		return fmt.Errorf("%s: poolOverrides.SequenceState needs both Hold and Gate, or neither", name)
 	}
@@ -955,9 +1484,9 @@ func (o poolOverrides) IsEmpty() bool {
 	return o.TP == nil && o.GPU == "" &&
 		o.MaxModelLen == nil && o.TotalKVBlocks == nil &&
 		o.LatencyModel == nil && o.MaxNumSeqs == nil && o.MaxNumBatchedTokens == nil &&
-		o.PrefixCachingDisabled == nil && o.KVOffload == nil && o.KVTransferTicksPerBlock == nil &&
+		o.PrefixCachingDisabled == nil && o.KVOffload == nil &&
 		o.SequenceState == nil && o.PrefixHit == nil && o.Scheduler == "" && o.PreemptionPolicy == "" &&
-		o.LongPrefillTokenThreshold == nil && o.DPLoadBalancing == ""
+		o.LongPrefillTokenThreshold == nil && o.DPLoadBalancing == "" && o.Speculative == nil
 }
 
 // resolvePoolConfig applies per-pool overrides to a global SimConfig.
@@ -997,9 +1526,6 @@ func resolvePoolConfig(global engineConfig, overrides poolOverrides) engineConfi
 	if overrides.KVOffload != nil {
 		resolved.Offload = *overrides.KVOffload
 	}
-	if overrides.KVTransferTicksPerBlock != nil {
-		resolved.KVTransferTicksPerBlock = *overrides.KVTransferTicksPerBlock
-	}
 	if overrides.SequenceState != nil {
 		resolved.SequenceState = *overrides.SequenceState
 	}
@@ -1015,6 +1541,438 @@ func resolvePoolConfig(global engineConfig, overrides poolOverrides) engineConfi
 	if overrides.LongPrefillTokenThreshold != nil {
 		resolved.LongPrefillTokenThreshold = *overrides.LongPrefillTokenThreshold
 	}
+	if overrides.Speculative != nil {
+		resolved.SpeculativeConfig = *overrides.Speculative
+	}
 
 	return resolved
+}
+
+// The host's Environment (design 6.3): what the cost model answers about a transfer an engine
+// started. The engine states each KV move it starts as engine.Transfer.Move, in the cost model's
+// terms (the catalog device of a tier, the node and rack at each end, the direction, the tokens);
+// the driver asks env.DemandFor(Environment, engine.Plan(), t) and gets the move's demand on the
+// fabric: its payload, its floor and the links it crosses with their full rates. This is
+// the cost model's side of that question for a kernel-backed run, and the only place the
+// simulator turns a move into a demand. It prices nothing else: the engines at this pin open
+// their pools' kernels themselves (engines/vllm/core/kernelmodel), so Graph, Chip, Memory, Price
+// and Acceptance are refused here by name, never answered with a number nobody computed.
+//
+// One transferEnvironment is built for each engine, from the kernels of its own pool and, for a
+// disaggregated run, of the pool it pulls from:
+//
+//   - A move between pools (plan.TransferPeer) is a decode engine's pull. The KV is the prefill
+//     pool's, so the prefill pool's kernel states it (Kernel.PDTransferDemand) between the two
+//     placements; the move's endpoints are each in their own pool's numbering, and a placement
+//     is the pool's first node plus the endpoint's node. The KV moves in whole blocks, so the
+//     tokens priced are the blocks' capacity.
+//   - A move to or from a tier (plan.TransferToTier, plan.TransferFromTier) is an offload copy.
+//     The kernel prices it as a time (Kernel.TierTime) and not as a demand, so the tier's link
+//     is recovered from that price: the floor is the price of no bytes, and the rate is what a
+//     payload large enough to be rate-bound gets (tierDemand).
+type transferEnvironment struct {
+	// own is the pool of the engine that asks, peer the pool its pulls read from (nil when
+	// there is no other pool).
+	own, peer *kernelmodel.Model
+	// across is the pool a peer WRITE of this engine lands in when it leaves its own pool: the other
+	// pool of a disaggregated run, nil in a colocated one (PeerWriteDemand).
+	across *kernelmodel.Model
+	// blockSize is the tokens in one KV block; the pools of a disaggregated run page alike.
+	blockSize int64
+	// rates are the tier links' rates, by tier and direction, recovered once (tierDemand).
+	rates map[tierKey]float64
+}
+
+type tierKey struct {
+	tier string
+	dir  kernel.Direction
+}
+
+var _ env.Environment = (*transferEnvironment)(nil)
+
+// newTransferEnvironment is the Environment of an engine in pool own, pulling from pool peer
+// (nil for a colocated run). It fails when own states no block size.
+func newTransferEnvironment(own, peer *kernelmodel.Model) (*transferEnvironment, error) {
+	e, err := own.Engine()
+	if err != nil {
+		return nil, err
+	}
+	te := &transferEnvironment{own: own, peer: peer, blockSize: int64(e.BlockSize),
+		rates: map[tierKey]float64{}}
+	if peer != own {
+		te.across = peer
+	}
+	return te, nil
+}
+
+// poolOrigin is where the pool's own numbering starts in the cluster's: the lowest node and the
+// lowest rack among the places of the pool's groups (GroupPlacementOf, the places instanceEndpoint
+// states). Every plan.Endpoint is counted from it in both coordinates (engine.PoolOrigin), so two
+// pools whose local rack 0 are different racks of the cluster stay different when a pull's two
+// ends are turned back into cluster placements. It is the minimum over the groups and not the
+// first group's place, so that no group of the pool is below it.
+func poolOrigin(m *kernelmodel.Model) engine.PoolOrigin {
+	first := m.GroupPlacementOf(0)
+	o := engine.PoolOrigin{Node: first.Node, Rack: first.Rack}
+	for g := 1; g < m.GroupCapacity(); g++ {
+		at := m.GroupPlacementOf(g)
+		o.Node, o.Rack = min(o.Node, at.Node), min(o.Rack, at.Rack)
+	}
+	return o
+}
+
+// errHostEnvironment says which questions this Environment does not answer, and why.
+func errHostEnvironment(what string) error {
+	return fmt.Errorf("cmd: the host's Environment answers transfers only: %s is asked of the cost model by the "+
+		"engine, which at this pin opens its pool's kernel itself (engines/vllm/core/kernelmodel)", what)
+}
+
+// Graph implements env.Environment; it is not answered here.
+func (*transferEnvironment) Graph(string) (*specmodel.Graph, error) {
+	return nil, errHostEnvironment("the model graph")
+}
+
+// Chip implements env.Environment; it is not answered here.
+func (*transferEnvironment) Chip(string) (*hardware.Chip, error) {
+	return nil, errHostEnvironment("the chip")
+}
+
+// Memory implements env.Environment; it is not answered here.
+func (*transferEnvironment) Memory(plan.PoolPlan) (kernel.MemoryBreakdown, error) {
+	return kernel.MemoryBreakdown{}, errHostEnvironment("memory")
+}
+
+// Price implements env.Environment; it is not answered here.
+func (*transferEnvironment) Price(plan.PoolPlan, plan.StepShape) (kernel.StepEstimate, error) {
+	return kernel.StepEstimate{}, errHostEnvironment("a step's price")
+}
+
+// HostDemand implements env.Environment: what a request of promptTokens asks of the admission
+// queue the engine's plan states, from the pool's kernel (Kernel.AdmissionDemand).
+func (e *transferEnvironment) HostDemand(_ plan.PoolPlan, promptTokens int) (kernel.HostDemand, error) {
+	return e.own.Kernel().AdmissionDemand(promptTokens), nil
+}
+
+// Acceptance implements env.Environment; it is not answered here.
+func (*transferEnvironment) Acceptance(string, string, string) (acceptance.Profile, error) {
+	return acceptance.Profile{}, errHostEnvironment("an acceptance profile")
+}
+
+// TransferDemand implements env.Environment: what the move t asks of the fabric.
+func (e *transferEnvironment) TransferDemand(p plan.PoolPlan, t plan.Transfer) (kernel.TransferDemand, error) {
+	if err := p.CheckTransfer(t); err != nil {
+		return kernel.TransferDemand{}, err
+	}
+	if t.Kind == plan.TransferPeer {
+		return e.pullDemand(p, t)
+	}
+	return e.tierDemand(t)
+}
+
+// blocksOf is the whole KV blocks tokens occupy.
+func (e *transferEnvironment) blocksOf(tokens int64) int64 {
+	return (tokens + e.blockSize - 1) / e.blockSize
+}
+
+// placement is the cluster's placement of an endpoint in the numbering of pool m, node and rack
+// both: the pool's origin added to each coordinate.
+func placement(m *kernelmodel.Model, at plan.Endpoint) kernel.Placement {
+	g := poolOrigin(m).Global(at)
+	return kernel.Placement{Node: g.Node, Rack: g.Rack, Pool: m.PlacementOf(0).Pool}
+}
+
+// ownEndpoint refuses an endpoint of the engine's own pool that the pool's plan does not have;
+// the far end of a pull is in another pool's plan, which this engine does not hold.
+func ownEndpoint(p plan.PoolPlan, at plan.Endpoint) error {
+	if nodes := max(1, p.Layout.Nodes); at.Node >= nodes {
+		return fmt.Errorf("endpoint node %d of a pool with %d node(s)", at.Node, nodes)
+	}
+	return nil
+}
+
+// pullDemand is a decode engine's pull from the prefill pool: the prefill kernel's
+// PDTransferDemand, in whole blocks, between the placements of the move's two ends. A pull of no
+// tokens finds its KV already here and demands nothing.
+func (e *transferEnvironment) pullDemand(p plan.PoolPlan, t plan.Transfer) (kernel.TransferDemand, error) {
+	if t.Tokens == 0 {
+		return kernel.TransferDemand{}, nil
+	}
+	if e.peer == nil {
+		return kernel.TransferDemand{}, fmt.Errorf("a pull between pools, and this engine has no other pool to pull from")
+	}
+	if err := ownEndpoint(p, t.To); err != nil {
+		return kernel.TransferDemand{}, fmt.Errorf("pull destination: %w", err)
+	}
+	from, to := placement(e.peer, t.From), placement(e.own, t.To)
+	tokens := e.blocksOf(int64(t.Tokens)) * e.blockSize
+	d := e.peer.Kernel().PDTransferDemand(int(tokens), from, to)
+	if err := d.Check(); err != nil {
+		return kernel.TransferDemand{}, fmt.Errorf("the kernel's demand for a %d-token pull from %+v to %+v is malformed: %w",
+			tokens, from, to, err)
+	}
+	if at := d.AloneTime(); at < 0 || at >= time.Duration(math.MaxInt64/2) {
+		return kernel.TransferDemand{}, fmt.Errorf("the kernel cannot price a %d-token KV pull from %+v to %+v "+
+			"(it reports %v): the link between them states no bandwidth -- check the scenario's cluster.fabric "+
+			"and the chip's IntraNodeBwGBps", tokens, from, to, at)
+	}
+	return d, nil
+}
+
+// PeerWriteDemand prices a p2p WRITE (sim.PeerWritePricer) of the bytes the engine states. The WRITE
+// leaves the engine's own pool (from = placement(own, Move.From)). Its destination is in the
+// peer's pool numbering: in a colocated run the engine's own pool, in a disaggregated run the
+// other pool (placement of the opposite pool).
+//
+// Named limit (inference-sim/inference-sim#2439): a WRITE between two instances of one pool in a disaggregated run
+// is read as crossing to the other pool, because a Move names an endpoint and not its pool.
+//
+// Between different global nodes the WRITE crosses the fabric: the kernel's PDTransferDemand links
+// and floor (NIC egress and ingress, and uplinks across switch groups) with Bytes set to the
+// WRITE's. Within one global node it is a copy between two places in host memory over one host
+// link, "host/node/<node>", at the rate of the CPU tier's link recovered as tierDemand recovers
+// it. That is a named substitution for design 6.1's host_copy_rate, which the registry does not
+// hold at this pin (inference-sim#2203). A WRITE of no bytes, or one whose ends do not resolve,
+// is refused.
+func (e *transferEnvironment) PeerWriteDemand(p plan.PoolPlan, t engine.Transfer, bytes int64) (kernel.TransferDemand, error) {
+	if bytes <= 0 {
+		return kernel.TransferDemand{}, fmt.Errorf("a peer WRITE of %d bytes", bytes)
+	}
+	if err := ownEndpoint(p, t.Move.From); err != nil {
+		return kernel.TransferDemand{}, fmt.Errorf("peer WRITE source: %w", err)
+	}
+	dest := e.own
+	if e.peer != nil {
+		dest = e.across
+	}
+	if dest == nil {
+		return kernel.TransferDemand{}, fmt.Errorf("a peer WRITE in a disaggregated run, and this engine has no other pool to write to")
+	}
+	if t.Move.To.Node < 0 || t.Move.To.Rack < 0 || t.Move.From.Node < 0 || t.Move.From.Rack < 0 {
+		return kernel.TransferDemand{}, fmt.Errorf("peer WRITE ends %+v -> %+v do not resolve", t.Move.From, t.Move.To)
+	}
+	from, to := placement(e.own, t.Move.From), placement(dest, t.Move.To)
+	k := e.own.Kernel()
+	if from.Node == to.Node {
+		rate := e.hostRate()
+		if rate <= 0 {
+			return kernel.TransferDemand{}, fmt.Errorf("the CPU tier's link states no rate, so a same-node peer WRITE cannot be priced")
+		}
+		d := kernel.TransferDemand{Bytes: bytes, Floor: k.TierTime(cpuTierDevice, kernel.DirectionFromTier, 0, 1),
+			Links: []kernel.LinkUse{{Link: kernel.LinkID(fmt.Sprintf("host/node/%d", from.Node)), BytesPerSecond: rate}}}
+		return d, d.Check()
+	}
+	tokens := e.blocksOf(int64(t.Move.Tokens)) * e.blockSize
+	d := k.PDTransferDemand(int(tokens), from, to)
+	d.Bytes = bytes
+	if err := d.Check(); err != nil {
+		return kernel.TransferDemand{}, fmt.Errorf("the kernel's demand for a peer WRITE from %+v to %+v is malformed: %w", from, to, err)
+	}
+	if at := d.AloneTime(); at < 0 || at >= time.Duration(math.MaxInt64/2) {
+		return kernel.TransferDemand{}, fmt.Errorf("the kernel cannot price a peer WRITE of %d bytes from %+v to %+v "+
+			"(it reports %v): the link between them states no bandwidth", bytes, from, to, at)
+	}
+	return d, nil
+}
+
+// cpuTierDevice is the catalog device of the CPU tier.
+const cpuTierDevice = build.OffloadCPUTier
+
+// hostRate is the bytes per second of the CPU tier's link, recovered once as tierDemand does.
+func (e *transferEnvironment) hostRate() float64 {
+	key := tierKey{cpuTierDevice, kernel.DirectionFromTier}
+	rate, ok := e.rates[key]
+	if !ok {
+		rate = tierRate(e.own.Kernel(), cpuTierDevice, kernel.DirectionFromTier)
+		e.rates[key] = rate
+	}
+	return rate
+}
+
+// tierDemand is an offload copy to or from the catalog device t.Tier on the node that holds it:
+// the whole blocks' bytes over one link at the rate the kernel prices the device. Alone, the
+// demand costs exactly Kernel.TierTime of the same bytes (the kernel prices a copy at the
+// device's bandwidth, the slower of it and the host link, and no less than its base latency),
+// and the Environment refuses to state one that does not, rather than state a rate it cannot
+// vouch for.
+func (e *transferEnvironment) tierDemand(t plan.Transfer) (kernel.TransferDemand, error) {
+	dir := kernel.DirectionFromTier
+	if t.Kind == plan.TransferToTier {
+		dir = kernel.DirectionToTier
+	}
+	k := e.own.Kernel()
+	node := placement(e.own, t.From)
+	bytes := e.blocksOf(int64(t.Tokens)) * k.SequenceVariableBytes(int(e.blockSize))
+	price := k.TierTime(t.Tier, dir, bytes, 1)
+	if price < 0 || price >= time.Duration(math.MaxInt64/2) {
+		return kernel.TransferDemand{}, fmt.Errorf("the kernel cannot price a copy of %d bytes %s tier %q (it reports %v)",
+			bytes, map[kernel.Direction]string{kernel.DirectionToTier: "to", kernel.DirectionFromTier: "from"}[dir], t.Tier, price)
+	}
+	key := tierKey{t.Tier, dir}
+	rate, ok := e.rates[key]
+	if !ok {
+		// One rate for the link, which every copy over it states (the link arbiter refuses a link
+		// stated at two). The recovered rate is a float that rounds once more than the kernel's
+		// (tierRate's probe is 2^50 bytes priced in whole nanoseconds, so it is off by under one
+		// part in 10^14), so it is raised by one part in 10^12: a copy alone then never drains later
+		// than the kernel's price, and sooner by a nanosecond per 1000 s of copy at most, which
+		// the copy's floor takes up below.
+		rate = tierRate(k, t.Tier, dir) * (1 + 1e-12)
+		e.rates[key] = rate
+	}
+	d := kernel.TransferDemand{
+		Bytes: bytes,
+		Floor: k.TierTime(t.Tier, dir, 0, 1),
+		Links: []kernel.LinkUse{{
+			Link:           kernel.LinkID(fmt.Sprintf("tier/%s/%s/node/%d", t.Tier, dirName(dir), node.Node)),
+			BytesPerSecond: rate,
+		}},
+	}
+	if d.AloneTime() < price {
+		// The copy drains a little before the kernel's price: its floor is the price, so alone it
+		// costs exactly that, and a copy that shares the link still drains at the link's one rate.
+		d.Floor = price
+	}
+	if d.AloneTime() != price {
+		return kernel.TransferDemand{}, fmt.Errorf("the demand of a copy of %d bytes %s tier %q costs %v alone but "+
+			"the kernel prices it at %v", bytes, dirName(dir), t.Tier, d.AloneTime(), price)
+	}
+	if err := d.Check(); err != nil {
+		return kernel.TransferDemand{}, err
+	}
+	return d, nil
+}
+
+func dirName(d kernel.Direction) string {
+	if d == kernel.DirectionToTier {
+		return "to"
+	}
+	return "from"
+}
+
+// tierRate is the bytes per second the kernel moves a copy at, recovered from its price of a
+// payload so large that the rate binds, not the floor: bytes over price. The probe is the
+// largest the price can state without saturating a Duration.
+func tierRate(k kernel.Kernel, tier string, dir kernel.Direction) float64 {
+	for probe := int64(1) << 50; probe > 1<<20; probe >>= 5 {
+		if d := k.TierTime(tier, dir, probe, 1); d > 0 && d < time.Duration(math.MaxInt64/4) {
+			return float64(probe) / d.Seconds()
+		}
+	}
+	return 0
+}
+
+// Instance loading time from the instance's weights (#1215).
+//
+// A policy bundle's instance_lifecycle.weight_source names a catalog storage tier. An instance
+// then loads in loading_delay (what does not depend on its weights) plus the time to read its
+// resident weights from that tier. The weights are the cost model's own per-rank figure (the bytes
+// it sizes KV against, design SUB-14), so a larger model, a wider tensor
+// parallelism or a quantised checkpoint changes the delay with no extra input. The rate is the
+// registry's offload_tier_<tier>_* entries for the instance's chip, read through the kernel's
+// TierTime, so a faster chip or tier loads faster and a chip the registry has no entry for is
+// refused by name.
+
+// weightLoadTime is the time for an instance of tpDegree ranks to read its resident weights
+// from tier on kernel k. The weights are the kernel's per-rank figure (FixedBytes, the bytes the
+// cost model itself sizes KV against); every rank on a node reads at once and shares the tier
+// (TierTime's queue depth), and the nodes of a multi-node instance read in parallel, so one
+// node's time is the instance's. At this pin the engine's PoolPlan does not yet state resident
+// weights (https://github.com/inference-sim/blis-latency-kernel/issues/84), so the kernel is the one source; when the plan does, this is
+// the figure to replace. Weights kept in host memory are not in the kernel's figure and are not
+// priced here.
+func weightLoadTime(k kernel.Kernel, gpusPerNode int, tier string, tpDegree int) (time.Duration, error) {
+	ranksOnNode := max(1, min(tpDegree, gpusPerNode))
+	bytes := k.FixedBytes().Weights
+	d := k.TierTime(tier, kernel.DirectionFromTier, bytes, ranksOnNode)
+	if d < 0 || d >= time.Duration(math.MaxInt64/4) {
+		return 0, fmt.Errorf("weight_source %q: the kernel cannot price a read of %d bytes from it", tier, bytes)
+	}
+	return d, nil
+}
+
+// weightLoader returns DeploymentConfig.WeightLoadTime: it prices an instance on the kernel of
+// its pool's chip, the variant for a chip other than the scenario's own (withPoolChips) and the
+// scenario's opened kernel otherwise.
+func weightLoader(def *engineModel, variants map[string]*poolChip) func(gpu, tier string, tpDegree int) (time.Duration, error) {
+	return func(gpu, tier string, tpDegree int) (time.Duration, error) {
+		m := def
+		if v, ok := variants[strings.ToLower(gpu)]; ok {
+			m = v.model
+		}
+		return weightLoadTime(m.Kernel(), m.Packaging().GPUsPerNode, tier, tpDegree)
+	}
+}
+
+// requireWeightSource refuses, before the run starts, a weight source that the kernel of any
+// chip the run places instances on cannot price. The refusal names the chip and the registry
+// entries the tier needs (the TierTime of a tier with no entry is unbounded, never zero).
+func requireWeightSource(tier string, def *engineModel, variants map[string]*poolChip) {
+	if tier == "" {
+		return
+	}
+	chips := map[string]*engineModel{gpu: def}
+	for _, v := range variants {
+		chips[v.chip] = v.model
+	}
+	names := make([]string, 0, len(chips))
+	for c := range chips {
+		names = append(names, c)
+	}
+	slices.Sort(names)
+	for _, c := range names {
+		if d := chips[c].Kernel().TierTime(tier, kernel.DirectionFromTier, 1, 1); d < 0 || d >= time.Duration(math.MaxInt64/4) {
+			logrus.Fatalf("policy bundle instance_lifecycle.weight_source %q cannot be priced on chip %q: the coefficient sets "+
+				"of the scenario carry no %s, %s and %s for it (the registry set cost-model-offload-tiers; the catalog's "+
+				"storage tiers are in catalog/devices/storage.yaml)", tier, c, coefficient.OffloadTierReadRate(tier),
+				coefficient.OffloadTierWriteRate(tier), coefficient.OffloadTierBaseLatency(tier))
+		}
+	}
+}
+
+// Peer endpoints: where each instance sits, for the engines that send it KV (inference-sim/inference-sim#2439). They are
+// here, with every other use of the vLLM engine, because only this file reaches it.
+
+// peerEndpoint is where each instance's workers sit, in the numbering of its own pool, for an
+// engine that sends it KV directly (engine.PeerPlaced; a p2p tier's WRITE ends there). A
+// disaggregated run's instances are where instanceEndpoint puts them. A colocated run's instance n
+// is the pool's n-th group, as the run's endpoint topology places it (build.EndpointGroupPlacements):
+// the node holding the group's first GPU, counted from the pool's lowest node and rack
+// (poolOrigin). Two instances on one node get one endpoint, and a WRITE between them is a move
+// within the node. Nil when no kernel is open.
+func peerEndpoint(pd *kernelPools, colocated *kernelmodel.Model) func(cluster.InstanceID) plan.Endpoint {
+	if pd != nil {
+		return pd.instanceEndpoint()
+	}
+	if colocated == nil {
+		return nil
+	}
+	origin := poolOrigin(colocated)
+	return func(id cluster.InstanceID) plan.Endpoint {
+		n, err := strconv.Atoi(strings.TrimPrefix(string(id), "instance_"))
+		if err != nil || n < 0 || n >= colocated.GroupCapacity() {
+			panic(fmt.Sprintf("peer endpoint: instance %q is not one of the pool's %d groups", id, colocated.GroupCapacity()))
+		}
+		at := colocated.GroupPlacementOf(n)
+		local, err := origin.Local(plan.Endpoint{Node: at.Node, Rack: at.Rack})
+		if err != nil {
+			panic(fmt.Sprintf("peer endpoint: instance %q: %v", id, err))
+		}
+		return local
+	}
+}
+
+// placePeerInstance states where a colocated run's instance sits when its engine exchanges KV with
+// peers (engine.Peered with an address): such an engine states its WRITEs from its own endpoint, so
+// left as built every instance would state the pool's first node. Other colocated engines are left as
+// built (placeInstance), and a disaggregated run's are placed there.
+func placePeerInstance(eng engine.Engine, colocated *kernelmodel.Model, index int) error {
+	p, ok := eng.(engine.Peered)
+	if !ok || p.PeerAddr() == "" || colocated == nil {
+		return nil
+	}
+	at := peerEndpoint(nil, colocated)(cluster.InstanceID(fmt.Sprintf("instance_%d", index)))
+	if err := engine.Place(eng, at, colocated.EnginePlacement().Nodes); err != nil {
+		return fmt.Errorf("instance_%d: %w", index, err)
+	}
+	return nil
 }

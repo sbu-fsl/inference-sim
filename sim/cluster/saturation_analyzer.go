@@ -81,7 +81,7 @@ func (a *V2SaturationAnalyzer) Analyze(metrics ModelSignals) AnalyzerResult {
 		supply       float64
 		demand       float64
 		replicaCount int
-		costPerHour  float64
+		costSum      float64 // sum of the replicas' CostPerHour, accumulated in slice order (R2)
 	}
 	variants := make(map[VariantSpec]*variantAgg)
 
@@ -89,7 +89,7 @@ func (a *V2SaturationAnalyzer) Analyze(metrics ModelSignals) AnalyzerResult {
 		// Skip replicas with uninitialized KV cache. Including them would produce zero supply
 		// with nonzero demand, triggering runaway scale-up. This should not occur for routable
 		// replicas — Loading instances never appear in metrics.Replicas; they are collected into
-		// RouterState.LoadingSnapshots and surfaced as PendingReplicaCount/PendingTotalKvCapacityTokens.
+		// ClusterState.LoadingSnapshots and surfaced as PendingReplicaCount/PendingTotalKvCapacityTokens.
 		if r.TotalKvCapacityTokens <= 0 {
 			logrus.Warnf("[analyzer] model %q: routable replica %q has zero TotalKvCapacityTokens — excluded from supply/demand; check KV cache initialization",
 				metrics.ModelID, r.InstanceID)
@@ -101,13 +101,14 @@ func (a *V2SaturationAnalyzer) Analyze(metrics ModelSignals) AnalyzerResult {
 		k2 := k1
 		effectiveCapacity := math.Min(k1, k2)
 
-		demand := float64(r.KvTokensInUse) + float64(r.QueueDepth)*a.config.AvgInputTokens
+		demand := float64(r.KvTokensInUse) + float64(float64(r.QueueDepth)*a.config.AvgInputTokens)
 
 		agg, ok := variants[r.Variant]
 		if !ok {
-			agg = &variantAgg{costPerHour: r.CostPerHour}
+			agg = &variantAgg{}
 			variants[r.Variant] = agg
 		}
+		agg.costSum += r.CostPerHour
 		agg.supply += effectiveCapacity
 		agg.demand += demand
 		agg.replicaCount++
@@ -119,11 +120,14 @@ func (a *V2SaturationAnalyzer) Analyze(metrics ModelSignals) AnalyzerResult {
 	vcs := make([]VariantCapacity, 0, len(variants))
 	for v, agg := range variants {
 		vcs = append(vcs, VariantCapacity{
-			Variant:        v,
-			Supply:         agg.supply,
-			Demand:         agg.demand,
-			ReplicaCount:   agg.replicaCount,
-			CostPerReplica: agg.costPerHour,
+			Variant:      v,
+			Supply:       agg.supply,
+			Demand:       agg.demand,
+			ReplicaCount: agg.replicaCount,
+			// Mean over the variant's replicas, so a variant whose replicas cost different
+			// amounts (a node-spanning instance bills several nodes) is priced at its
+			// population's mean, not at whichever replica came first (#1536).
+			CostPerReplica: agg.costSum / float64(agg.replicaCount),
 		})
 	}
 	sort.Slice(vcs, func(i, j int) bool {

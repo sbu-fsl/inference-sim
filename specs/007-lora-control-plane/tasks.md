@@ -155,7 +155,7 @@ adapter-blind router; scorer not selected → routing unchanged.
 **Dependencies**: Phase 4 (resident set → snapshot), Phase 3 (identity).
 
 - [ ] T035 [US4] Write scorer contract tests in the simulator's routing-scorers test file: warm instance scores > cold (US4-1); empty `req.Adapter` ⇒ neutral; scorer absent from profile ⇒ routing unchanged (US4-3, INV-6); reads only `Adapter`/`ResidentAdapters`, never `OutputTokens` (INV-9) (fail first)
-- [ ] T036 [US4] Add `ResidentAdapters` field to `RoutingSnapshot` in `sim/routing.go` (zero value ⇒ scorer neutral)
+- [ ] T036 [US4] Add `ResidentAdapters` field to `RoutingSnapshot` in `sim/instance_status.go` (zero value ⇒ scorer neutral)
 - [ ] T037 [US4] Populate `ResidentAdapters` in `buildRouterState()` (`sim/cluster/cluster_event.go`) at Periodic freshness (INV-7); confirm adapter rides the existing per-model routing filter
 - [ ] T038 [US4] Implement `lora-affinity` `scorerFunc` + register in `validScorerNames` (R8) and the `newScorerWithObserver` switch in the simulator's routing-scorers file; min-max normalize (llm-d parity); doc comment declares `ResidentAdapters` + Periodic tier (R17), to pass T035
 - [ ] T039 [US4] Add `--lora-scorer-weight` flag + profile composition in the run command's file and `cmd/replay.go` with `Flags().Changed` guard (R18)
@@ -189,7 +189,7 @@ per-adapter TTFT comparison report with an error metric.
 
 - [ ] T044 [P] Run/replay parity integration test (INV-13): export a trace with adapters via `--trace-output`, replay with identical flags, assert identical per-request metrics
 - [ ] T045 [P] Determinism regression test (INV-6, SC-006): same seed + adapter config → byte-identical stdout across two runs
-- [ ] T046 [P] Update docs: `CLAUDE.md` "Current Implementation Focus" + valid scorer list (add `lora-affinity`); `docs/guide/` routing/latency pages; `docs/contributing/extension-recipes.md`
+- [ ] T046 [P] Update docs: `CLAUDE.md` "Current Implementation Focus" + valid scorer list (add `lora-affinity`); the routing and latency guide pages; `.github/agent-prompts/extension-recipes.md`
 - [ ] T047 R15/R12 sweep: grep for stale `PR N` / `TODO.*PR N` references and resolve; regenerate + document golden dataset if any output format changed
 - [ ] T048 Verification gate: `go build ./... && go test ./... -count=1 && golangci-lint run ./...` — all MUST report zero failures
 

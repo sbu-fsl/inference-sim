@@ -24,7 +24,7 @@ Both `run` and `replay` accept the flags. The meter sits in `sim.EngineDriver` a
 
 | `model:` | Power per GPU during a step | Source |
 |---|---|---|
-| `resource_share` | `Σ_r (t_r / Σt) · W_r` over the kernel's busy time on `sm`, `hbm`, `nvlink`, `nic`, `pcie`, `copy_engine`, `host` | This work; constants from Patel et al. (ASPLOS'24). Needs an engine that exposes `sim.StepBreakdown`. The blis-vllm 0.32 engine does not yet, so it is refused there. |
+| `resource_share` | `Σ_r (t_r / Σt) · W_r` over the kernel's busy time on `sm`, `hbm`, `nvlink`, `nic`, `pcie`, `copy_engine`, `host` | This work; constants from Patel et al. (ASPLOS'24). Needs an engine that exposes `sim.StepBreakdown`. The vLLM engine does not yet, so it is refused there. |
 | `utilization` | `P_idle + (P_max − P_idle) · min(1, MFU/MFU_sat)^γ` with `MFU = 2·N_active/TP · tokens / (peak · t)` | Vidur-Energy (Özcan et al., arXiv:2507.11417) |
 | `tdp` | constant `watts` | Rated-power baseline |
 

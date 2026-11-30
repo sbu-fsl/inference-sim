@@ -608,6 +608,7 @@ func TestJainFairnessIndex_Empty_ReturnsZero(t *testing.T) {
 // step series, the in-flight step function starts and ends at zero and never exceeds the
 // requests sent, and the KV capacity per replica is the instance pool's.
 func TestAggregatedMetrics_CarriesTheMeasuredWindowInputs(t *testing.T) {
+	skipRetiredEngine(t, "the engine reserves a null block, so capacity differs by one block")
 	requests := makeSharedPrefixRequests(12, 0, 64, 32, 8, 2_000)
 	phases := map[string]sim.Phase{}
 	for i, r := range requests {
@@ -636,8 +637,8 @@ func TestAggregatedMetrics_CarriesTheMeasuredWindowInputs(t *testing.T) {
 			warm += o.Steps
 		}
 	}
-	if warm != 4*7 || total != len(agg.AllITLs) {
-		t.Errorf("owners hold %d warm-up steps (want 28) and %d in all (AllITLs has %d)", warm, total, len(agg.AllITLs))
+	if warm != 4*7 || total != agg.AllITLs.Len() {
+		t.Errorf("owners hold %d warm-up steps (want 28) and %d in all (AllITLs has %d)", warm, total, agg.AllITLs.Len())
 	}
 	samples := agg.InFlightSamples
 	if len(samples) == 0 || samples[len(samples)-1].Count != 0 {

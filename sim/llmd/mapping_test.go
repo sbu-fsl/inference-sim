@@ -4,13 +4,13 @@ import (
 	"fmt"
 	"testing"
 
-	cengine "github.com/inference-sim/blis-vllm/compat/engine"
+	cengine "github.com/inference-sim/inference-sim/engines/vllm/core/runconfig"
 
 	"github.com/inference-sim/inference-sim/sim"
 	"github.com/inference-sim/inference-sim/sim/cluster"
 )
 
-// These tests exercise rows of the migration table in docs/guide/routing.md ("From BLIS's former
+// These tests exercise rows of the migration table in the design ("From BLIS's former
 // routing features"): each former BLIS feature's llm-d configuration does, in a simulation, what
 // the former feature was for.
 
@@ -101,7 +101,7 @@ schedulingProfiles:
 	reqs := append(append(short, unique...), shared...)
 	dep := testDeployment(4)
 	dep.PrefillInstances, dep.DecodeInstances = 2, 2
-	dep.PDTransferTime = func(tokens int64, _, _ cluster.InstanceID) int64 { return 50 + tokens/50 }
+	setPDPrice(&dep, func(tokens int64) int64 { return 50 + tokens/50 })
 	cs := newCluster(dep, cluster.NewSliceRequestSource(reqs), nil)
 	cs.SetGateway(New(Options{Model: "test-model", PodLabels: roleLabels, EPPFlags: append(DefaultEPPFlags(), "--config-text="+config)}))
 	if err := cs.Run(); err != nil {

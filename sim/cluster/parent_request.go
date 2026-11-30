@@ -7,7 +7,7 @@ import "github.com/inference-sim/inference-sim/sim"
 type ParentRequest struct {
 	gatewayDone     bool         // the gateway has been told the request ended
 	ID              string       // Original request ID
-	OriginalRequest *sim.Request // Pointer to the original request (for metadata)
+	OriginalRequest *sim.Request // The original request (for metadata); once the parent ends, a copy of it without InputTokens (releaseParentTokens)
 	PrefillSubReqID string
 	PrefillSubReq   *sim.Request // Pointer to the prefill sub-request, set when the parent is created; its DepartureTime is when the KV the handoff moves exists.
 	DecodeSubReqID  string
@@ -18,6 +18,9 @@ type ParentRequest struct {
 	// parent from here (evictParent).
 	DecodeWaiting *sim.Request
 	NumKVBlocks   int64 // the prompt's KV blocks (ceil(inputLen / blockSize))
+	// promptTokens is the original request's prompt length, kept because the parent drops its
+	// requests' tokens once it ends (releaseParentTokens).
+	promptTokens int64
 	// PulledKVBlocks are the blocks the decode side's NIXL pull moves: the prompt's blocks less
 	// those the decode instance's prefix cache already held when it reserved them
 	// (InstanceSimulator.ReserveTransferredKV). Set at transfer start; the handoff is priced
@@ -31,7 +34,7 @@ type ParentRequest struct {
 	TransferStartTime    int64
 	TransferCompleteTime int64
 	// TransferAloneTicks is what the handoff would take alone on the fabric
-	// (DeploymentConfig.PDTransferTime). TransferCompleteTime - TransferStartTime exceeds it
+	// (the Environment's demand for the pull, alone). TransferCompleteTime - TransferStartTime exceeds it
 	// only by the time contended links added (INV-P2-2): the handoff's queueing delay.
 	TransferAloneTicks int64
 	DecodeEnqueueTime  int64
@@ -59,6 +62,19 @@ type ParentRequest struct {
 	PrefillInstanceID InstanceID
 	DecodeInstanceID  InstanceID
 
+	// P2P is whether the handoff goes through vLLM's p2p KV tier (p2pHandoff): the decode engine
+	// loads the prompt from the prefill engine's WRITE, and the handoff's pull is not a transfer of
+	// the cluster's. The WRITEs that served it are counted in P2PWrites; the first started at
+	// P2PWriteStart and the last landed at P2PWriteLand. P2PWriteDurationTicks sums their durations
+	// and P2PWriteQueueDelayTicks sums their excess over the cost of each WRITE alone.
+	// If decode produces output without a landed WRITE, it already held the
+	// prompt or recomputed it, for example after a rejected peer connect (inference-sim#2214).
+	P2P                         bool
+	P2PWrites                   int
+	P2PWriteStart, P2PWriteLand int64
+	P2PWriteDurationTicks       int64
+	P2PWriteQueueDelayTicks     int64
+
 	// EncodeInstanceIDs are the encoders the router chose for a multimodal request, in the
 	// router's order (x-llm-d-encoder-hosts-ports), empty when it was not encoded.
 	EncodeInstanceIDs []InstanceID
@@ -78,6 +94,7 @@ func NewParentRequest(req *sim.Request, blockSizeTokens int64) *ParentRequest {
 		PrefillSubReqID: req.ID + "_prefill",
 		DecodeSubReqID:  req.ID + "_decode",
 		NumKVBlocks:     numBlocks,
+		promptTokens:    inputLen,
 		PulledKVBlocks:  numBlocks,
 		ArrivalTime:     req.ArrivalTime,
 	}

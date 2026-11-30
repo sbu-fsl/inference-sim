@@ -2,7 +2,7 @@ package cluster
 
 import (
 	"fmt"
-	cengine "github.com/inference-sim/blis-vllm/compat/engine"
+	cengine "github.com/inference-sim/inference-sim/engines/vllm/core/runconfig"
 	"math"
 	"reflect"
 	"testing"
@@ -55,6 +55,17 @@ func pdDecodeOwnE2E(cs *ClusterSimulator, decodeSubReqID string) (e2e float64, s
 		}
 	}
 	return 0, 0, false
+}
+
+// pdWantE2E is the arrival-to-last-token span of a completed parent from its decode sub-request's
+// own measurements: the decode instance measures from the decode schedule instant, so the wait
+// before it is added, unless the engine stamped a first token on the sub-request, which makes the
+// span arrival-relative already.
+func pdWantE2E(parent *ParentRequest, decodeOwnE2E float64, decodeDelay int64) float64 {
+	if parent.DecodeSubReq != nil && parent.DecodeSubReq.FirstTokenTime != 0 {
+		return decodeOwnE2E
+	}
+	return float64(decodeDelay) + decodeOwnE2E
 }
 
 // runShortOutputPD runs a PD cluster with the given per-request output length and
@@ -116,6 +127,7 @@ func TestPDParentE2E_INV5_ShortOutputs(t *testing.T) {
 // single decode step (ITL[0]=300) — a physically impossible client-visible
 // latency for a request that emitted at least one token.
 func TestPDParentE2E_GeqSingleDecodeStep(t *testing.T) {
+	skipRetiredEngine(t, "no parent completes in the fixture")
 	m, cs := runShortOutputPD(t, 1, 5)
 	checked := 0
 	for _, parent := range cs.ParentRequests() {
@@ -182,6 +194,7 @@ func TestPDParentE2E_GeqDecodeOwnE2E(t *testing.T) {
 // caveat, and the INV-5 / non-PD-baseline tests for the physically-independent
 // laws). It is the E2E-analog of the #1512 TTFT reconstruction guard.
 func TestPDParentE2E_ReconstructsArrivalToCompletionSpan(t *testing.T) {
+	skipRetiredEngine(t, "no parent completes in the fixture")
 	for _, outTokens := range []int{1, 3, 10} {
 		outTokens := outTokens
 		t.Run(fmt.Sprintf("out=%d", outTokens), func(t *testing.T) {
@@ -562,6 +575,52 @@ func TestPDParentE2E_ProjectionBranches(t *testing.T) {
 	}
 }
 
+func TestPDParentMetrics_TimeoutFirstTokenBoundary(t *testing.T) {
+	const arrival, deadline int64 = 100, 500
+	for _, tc := range []struct {
+		name       string
+		first      int64
+		wantOutput bool
+	}{
+		{name: "before deadline", first: deadline - 1, wantOutput: true},
+		{name: "at deadline", first: deadline, wantOutput: true},
+		{name: "after deadline", first: deadline + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sim.NewMetrics()
+			parent := &ParentRequest{
+				ID: "parent", PrefillSubReqID: "prefill", DecodeSubReqID: "decode",
+				OriginalRequest: &sim.Request{ID: "parent", ArrivalTime: arrival},
+				ArrivalTime:     arrival, CompletionTime: deadline, DecodeInstanceID: "decoder",
+				DecodeSubReq: &sim.Request{
+					ID: "decode", State: sim.StateTimedOut, ArrivalTime: arrival,
+					TTFTSet: true, FirstTokenTime: tc.first - arrival,
+				},
+			}
+			m.RequestTTFTs[parent.PrefillSubReqID] = 150
+			m.RequestTTFTs[parent.DecodeSubReqID] = float64(tc.first - arrival)
+			m.Requests[parent.DecodeSubReqID] = sim.NewRequestMetrics(parent.DecodeSubReq, float64(arrival)/1e6)
+			cs := &ClusterSimulator{
+				aggregatedMetrics: m,
+				parentRequests:    map[string]*ParentRequest{parent.ID: parent},
+			}
+			cs.projectPDMetrics()
+
+			got, hasTTFT := m.RequestTTFTs[parent.ID]
+			_, hasRow := m.Requests[parent.ID]
+			if hasTTFT != tc.wantOutput || hasRow != tc.wantOutput {
+				t.Errorf("TTFT present = %v, metric row present = %v, want both %v", hasTTFT, hasRow, tc.wantOutput)
+			}
+			if hasTTFT && got != float64(tc.first-arrival) {
+				t.Errorf("TTFT = %v, want %d", got, tc.first-arrival)
+			}
+			if _, ok := m.RequestE2Es[parent.ID]; ok {
+				t.Error("a timed-out request has no completed latency")
+			}
+		})
+	}
+}
+
 // TestPDParentMetrics_NoTokenExcludedFromLatency is the companion invariant test
 // for issue #1511. A PD-disaggregated parent that reaches a terminal CompletionTime
 // but emitted NO token — the three no-token outcomes of the drop/timeout taxonomy —
@@ -571,7 +630,8 @@ func TestPDParentE2E_ProjectionBranches(t *testing.T) {
 // completed has an E2E and a completion time -- a timeout AFTER the first token is still
 // a timeout, as on the non-P/D path.
 //
-// Discriminator: parent.DecodeSubReq != nil && len(parent.DecodeSubReq.ITL) > 0.
+// These fixtures use inter-token gaps to identify served output.
+// TestPDParentMetrics_TimeoutFirstTokenBoundary covers explicit first-token stamps.
 //
 //	| outcome                       | DecodeSubReq | ITL | served token | parent entries       |
 //	| successful decode             | non-nil      | ≥1  | yes          | present              |
@@ -713,7 +773,7 @@ func TestPDParentMetrics_NoTokenExcludedFromLatency(t *testing.T) {
 
 // TestPDParentMetrics_TTFTSamplesAcrossDrop: a run mixing a served parent with a no-token
 // drop reports one TTFT sample, the served parent's (issue #1511). Every TTFT statistic is
-// derived from these samples (DEV-9), so there is no aggregate to drift from them (#1628).
+// derived from these samples (DEV-9), so there is no aggregate to drift from them.
 func TestPDParentMetrics_TTFTSamplesAcrossDrop(t *testing.T) {
 	origReq := &sim.Request{ID: "orig", ArrivalTime: 0}
 	served := &ParentRequest{
@@ -732,7 +792,7 @@ func TestPDParentMetrics_TTFTSamplesAcrossDrop(t *testing.T) {
 	m.RequestTTFTs[served.PrefillSubReqID] = 2500
 	m.RequestTTFTs[dropped.PrefillSubReqID] = 1800
 	// The served parent's decode sub-request was preempted and prefilled again, which stamped
-	// a decode TTFT of its own (#1628); the projection must leave no sample under that key.
+	// a decode TTFT of its own; the projection must leave no sample under that key.
 	m.RequestTTFTs[served.DecodeSubReqID] = 777
 	m.RequestSchedulingDelays[served.DecodeSubReqID] = 151
 	m.RequestE2Es[served.DecodeSubReqID] = 301

@@ -18,7 +18,7 @@ import (
 // Three layers:
 //
 //  1. TestCatalogStrictLoad_CommittedFixtureCatalog — unconditional, over the catalog of the
-//     blis-substrate module go.mod selects. Proves every committed model graph loads and validates through the
+//     the substrate module go.mod selects. Proves every committed model graph loads and validates through the
 //     loader a run uses, every committed preset loads through the production preset reader, and the
 //     committed storage-device table loads — on real data, in every `go test ./cmd/...` run.
 //  2. TestCatalogStrictLoad_CompleteCatalogLoadsClean and the contract tables — a fully
@@ -30,7 +30,7 @@ import (
 //     test skips when the variable is unset, so a local `go test ./...` needs no catalog
 //     checkout.
 
-// fixtureCatalog is the catalog/ of the blis-substrate module go.mod selects.
+// fixtureCatalog is the catalog/ of the substrate module go.mod selects.
 var fixtureCatalog = substratedata.MustCatalog()
 
 // The well-formed bodies every temp catalog is built from are the substrate catalog's own
@@ -185,7 +185,7 @@ func TestCatalogStrictLoad_CommittedFixtureCatalog(t *testing.T) {
 // checkout.
 //
 // Wiring that script into .github/workflows/ci.yml as a `catalog-load` job is a PENDING HUMAN
-// EDIT — the delivery loop's token cannot push workflow files (docs/contributing/automated-delivery.md),
+// EDIT — the delivery loop's token cannot push workflow files (.github/agent-prompts/automated-delivery.md),
 // so the job body is quoted verbatim in the script's header for a human to paste. Until it
 // lands, this test runs on demand rather than on every PR; the unconditional coverage is
 // TestCatalogStrictLoad_CommittedFixtureCatalog over the substrate's catalog.
@@ -304,7 +304,7 @@ func TestCatalogStrictLoad_StrictRules(t *testing.T) {
 			name: "unknown key in storage-device table",
 			mutate: func(t *testing.T, root string) {
 				writeCatalogFile(t, catalogStorageDevicesPath(root),
-					validDeviceTable+"tape: {read_bandwidth_mb_s: 1.0, write_bandwidth_mb_s: 1.0, base_latency_us: 1.0, seek_latency: 9.0}\n")
+					validDeviceTable+"tape: {_comment: \"a class\", seek_latency: 9.0}\n")
 			},
 			wantFile:    catalogStorageDevicesRelPath,
 			wantPhrases: []string{"seek_latency"},
@@ -569,7 +569,7 @@ func TestCatalogStrictLoad_DevicesNamespaceWithNothingReadableIsReported(t *test
 
 	// The negative control that keeps the rule from becoming "devices/ is mandatory": an
 	// EMPTY namespace (or an absent one) stays silent, because nothing reads the table until a
-	// --kv-offload-config tier names a device_class.
+	// scenario's offload tier names a storage device.
 	t.Run("empty namespace stays silent", func(t *testing.T) {
 		root := newCompleteCatalog(t)
 		if err := os.Remove(catalogStorageDevicesPath(root)); err != nil {
@@ -584,7 +584,7 @@ func TestCatalogStrictLoad_DevicesNamespaceWithNothingReadableIsReported(t *test
 // TestCatalogStrictLoad_EmptyTrailingDocumentIsNotCountedByTheHostGate is the precision control
 // on the one-document rule: a file ending in a bare `---` carries no second document (yaml.v3
 // decodes it as nil), so this gate does not count it, and refusing it here would reject a
-// harmless separator rather than hidden content. blis-substrate v0.13.0's own typed loader is
+// harmless separator rather than hidden content. the substrate v0.13.0's own typed loader is
 // stricter (SUB-12: a file is one document, and a bare trailing `---` is a second one), so the
 // catalog load refuses such a file, naming it, in the substrate's words; the gate's verdict and
 // the substrate's are both stated, so neither moves unnoticed.

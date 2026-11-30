@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/inference-sim/blis-substrate/contracts/spec/trace"
 	"github.com/inference-sim/inference-sim/sim/workload"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/trace"
 )
 
 // sim11Trace is the fixture TestSIM11_TraceFieldsConsumedChangeTheResult toggles: 120 requests
@@ -148,7 +148,7 @@ func sim11Precise(t *testing.T, speculative bool) func(*workload.TraceHeader, []
 //     is replayed whole (build.ReconcileReplayKVOffload), and the round trip is pinned by
 //     TestKVOffload_EndToEnd_RunReplayRoundTrip and TestINV13_RunReplayParity_Offload.
 //   - Header.Mode: consumed only through replayRecordsDeployment (mode converted lets
-//     --kv-offload-config add a deployment), tested by TestTraceHeader_RecordsDeployment.
+//     the scenario's offload block add a deployment), tested by TestTraceHeader_RecordsDeployment.
 //   - Header.SessionContextGrowth, Record.ThinkTimeUs, Record.InputTokensReset: consumed by the
 //     closed-loop and fixed-accumulate modes, pinned by
 //     TestReplayCmd_ClosedLoopAccumulate_FaithfulReExport and TestReplayFixedAccumulate_*.
@@ -221,8 +221,15 @@ func TestSIM11_TraceFieldsConsumedChangeTheResult(t *testing.T) {
 	}
 	notToggled := map[string]bool{
 		"TraceHeader.KVOffload": true, "TraceHeader.Mode": true, "TraceHeader.SessionContextGrowth": true,
+		// Acceptance selects a speculative profile, and the fixture's scenario does not speculate;
+		// TestAcceptanceTermsOfPresetSurviveReplay changes the resolved profile with it.
+		"TraceHeader.Acceptance":  true,
 		"TraceRecord.ThinkTimeUs": true, "TraceRecord.InputTokensReset": true, "TraceRecord.ImageTokens": true,
 		"TraceRecord.AudioTokens": true, "TraceRecord.VideoTokens": true, "TraceRecord.Streaming": true,
+		// Phases and the phase column are consumed together; a header with phases needs every row to
+		// name one, so one toggle cannot change either alone. TestResult_PhasedTraceReplaysDrainGated...
+		// shows the pair changes the run.
+		"TraceHeader.Phases": true, "TraceRecord.Phase": true,
 	}
 	var consumed []string
 	for _, typ := range []string{"TraceHeader", "TraceRouterConfig", "TraceKVOffloadConfig", "TraceKVOffloadTier",
@@ -240,6 +247,8 @@ func TestSIM11_TraceFieldsConsumedChangeTheResult(t *testing.T) {
 	sort.Strings(consumed)
 
 	catalogDir, defaultsPath := setupKernelTestFixturesWithDefaults(t)
+	// The precise-prefix router reads token IDs the engines' render endpoints give it.
+	scenarios := kernelScenariosDirServingRender(t)
 	raw := func(muts ...mutate) string {
 		h, r := sim11Trace()
 		for _, m := range muts {
@@ -251,7 +260,7 @@ func TestSIM11_TraceFieldsConsumedChangeTheResult(t *testing.T) {
 			t.Fatal(err)
 		}
 		return runReplayCaptureStdout(t, []string{"--trace-header", hp, "--trace-data", dp,
-			"--catalog", catalogDir, "--scenario", kernelTestScenario, "--scenarios", kernelScenariosDir(t),
+			"--catalog", catalogDir, "--scenario", kernelTestScenario, "--scenarios", scenarios,
 			"--registry", kernelRegistryDir(t), "--defaults-filepath", defaultsPath,
 			"--num-instances", "2", "--horizon", "60000000"})
 	}
@@ -287,7 +296,7 @@ func TestSIM11_TraceFieldsConsumedChangeTheResult(t *testing.T) {
 }
 
 // TestReplayRecordsDeployment: the header's mode is consumed in one place. A trace of mode
-// converted records no deployment, so --kv-offload-config may add one; a generated or replayed trace records
+// converted records no deployment, so the scenario's offload block may add one; a generated or replayed trace records
 // its deployment, and an agentic replay has no trace header at all.
 func TestReplayRecordsDeployment(t *testing.T) {
 	for _, c := range []struct {

@@ -2,13 +2,47 @@ package sim
 
 import (
 	"testing"
+	"time"
 
-	"github.com/inference-sim/blis-substrate/contracts/conformance/enginetest"
-	"github.com/inference-sim/blis-substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/conformance/enginetest"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/plan"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
+	"github.com/inference-sim/inference-sim/substrate/contracts/units"
+
+	"github.com/inference-sim/inference-sim/sim/internal/testutil"
 )
 
+// tierDevice is the catalog device the fakes' tier stands for, and tierPlan the pool plan they
+// state (engine.Planned): one node, one tier.
+const tierDevice = "cpu_dram"
+
+func tierPlan() plan.PoolPlan {
+	return plan.PoolPlan{Hardware: "fake-chip", Layout: plan.Layout{Tensor: 1, RanksPerNode: 1, Nodes: 1},
+		Tiers: []plan.KVTier{{Device: tierDevice}}}
+}
+
+// tierTransfer is a copy of one block of 16 tokens as an engine states it: its own report (the
+// tier's name in the engine's configuration) and the Move the cost model prices.
+func tierTransfer(id engine.TransferID, req string, k engine.TransferKind) engine.Transfer {
+	mk := plan.TransferToTier
+	if k == engine.TransferLoad {
+		mk = plan.TransferFromTier
+	}
+	return engine.Transfer{ID: id, Request: req, Kind: k, Tier: "cpu", Tokens: 16, Blocks: 1,
+		Move: plan.Transfer{Tokens: units.Tokens(16), Kind: mk, Tier: tierDevice}}
+}
+
+// tierEnv prices every tier copy at ticks microseconds alone, whatever its size: a demand of a
+// floor and no payload.
+func tierEnv(ticks int64) testutil.PullEnv {
+	return testutil.PullEnv{BlockTokens: 16, Tier: func(plan.Transfer) kernel.TransferDemand {
+		return kernel.TransferDemand{Floor: time.Duration(ticks) * time.Microsecond}
+	}}
+}
+
 // tiered is a FIFO whose first batch that runs requests starts one CPU-tier store and two loads,
-// each priced at 100 us, and records when each is reported done.
+// each priced at 100 us by the Environment, and records when each is reported done.
 type tiered struct {
 	*enginetest.FIFO
 	started bool
@@ -24,12 +58,13 @@ func (e *tiered) Schedule(now engine.Time) (engine.Batch, error) {
 	e.started = true
 	for _, k := range []engine.TransferKind{engine.TransferStore, engine.TransferLoad, engine.TransferLoad} {
 		e.next++
-		b.TransfersStarted = append(b.TransfersStarted, engine.Transfer{ID: 1000 + e.next, Kind: k, Tier: "cpu", Blocks: 1})
+		b.TransfersStarted = append(b.TransfersStarted, tierTransfer(1000+e.next, "a", k))
 	}
 	return b, nil
 }
 
-func (e *tiered) TransferTime(engine.Transfer) (engine.Duration, bool) { return 100, true }
+// Plan implements engine.Planned.
+func (e *tiered) Plan() plan.PoolPlan { return tierPlan() }
 
 func (e *tiered) TransferDone(id engine.TransferID, ok bool, now engine.Time) error {
 	if id > 1000 {
@@ -51,7 +86,7 @@ func TestEngineDriver_TierTransfersRunOneStreamPerDirectionAfterTheirStep(t *tes
 		t.Fatal(err)
 	}
 	eng := &tiered{FIFO: fifo, done: map[engine.TransferID]int64{}}
-	d := NewEngineDriver(eng, EngineDriverConfig{Horizon: 1 << 40})
+	d := NewEngineDriver(eng, EngineDriverConfig{Horizon: 1 << 40, Environment: tierEnv(100)})
 	d.InjectArrival(&Request{ID: "a", InputTokens: tokens(8), OutputTokens: tokens(1)})
 	d.Run()
 	want := map[engine.TransferID]int64{1001: 150, 1002: 150, 1003: 250}
@@ -82,12 +117,13 @@ func (e *emptyTiered) Schedule(now engine.Time) (engine.Batch, error) {
 	}
 	if e.ran && !e.started {
 		e.started = true
-		b.TransfersStarted = []engine.Transfer{{ID: 1001, Kind: engine.TransferStore, Tier: "cpu", Blocks: 1}}
+		b.TransfersStarted = []engine.Transfer{tierTransfer(1001, "a", engine.TransferStore)}
 	}
 	return b, nil
 }
 
-func (e *emptyTiered) TransferTime(engine.Transfer) (engine.Duration, bool) { return 100, true }
+// Plan implements engine.Planned.
+func (e *emptyTiered) Plan() plan.PoolPlan { return tierPlan() }
 
 func (e *emptyTiered) TransferDone(id engine.TransferID, ok bool, now engine.Time) error {
 	if id > 1000 {
@@ -107,10 +143,48 @@ func TestEngineDriver_TierTransferOfAnEmptyScheduleWaitsForTheBatchInFlight(t *t
 		t.Fatal(err)
 	}
 	eng := &emptyTiered{FIFO: fifo, done: map[engine.TransferID]int64{}}
-	d := NewEngineDriver(eng, EngineDriverConfig{Horizon: 1 << 40})
+	d := NewEngineDriver(eng, EngineDriverConfig{Horizon: 1 << 40, Environment: tierEnv(100)})
 	d.InjectArrival(&Request{ID: "a", InputTokens: tokens(8), OutputTokens: tokens(1)})
 	d.Run()
 	if !eng.started || eng.done[1001] != 150 {
 		t.Fatalf("store started %v, done at %d; want done at 150", eng.started, eng.done[1001])
+	}
+}
+
+// landEvent reports a tier copy landed.
+type landEvent struct {
+	at int64
+	id engine.TransferID
+}
+
+func (e *landEvent) Timestamp() int64    { return e.at }
+func (e *landEvent) Priority() int       { return PriorityQueued }
+func (e *landEvent) run(d *EngineDriver) { d.TierLanded(e.id, e.at) }
+
+// With a host that shares link capacity among the copies (OnTierPriced), the driver hands a copy over
+// when it starts moving and the engine hears it landed only when the host says so; copies of one kind
+// still move one after another, and every copy waits for the compute stream. The store and the first
+// load start at 50, after the 50 us batch; the second load starts when the first lands, which the
+// host here ends 300 us after it starts (a copy slowed by sharing), not at 150.
+func TestEngineDriver_TierCopiesTheHostSharesStartInOrderAndLandWhenTheHostSays(t *testing.T) {
+	fifo, err := enginetest.NewFIFO(enginetest.FIFOConfig{MaxRunning: 1, TokenBudget: 8, InFlight: 1, StepBaseUs: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &tiered{FIFO: fifo, done: map[engine.TransferID]int64{}}
+	d := NewEngineDriver(eng, EngineDriverConfig{Horizon: 1 << 40, Environment: tierEnv(100)})
+	starts := map[engine.TransferID]int64{}
+	d.OnTierPriced = func(id engine.TransferID, _ kernel.TransferDemand, at int64) {
+		starts[id] = at
+		d.schedule(&landEvent{at: at + 300, id: id})
+	}
+	d.InjectArrival(&Request{ID: "a", InputTokens: tokens(8), OutputTokens: tokens(1)})
+	d.Run()
+	wantStart := map[engine.TransferID]int64{1001: 50, 1002: 50, 1003: 350}
+	wantDone := map[engine.TransferID]int64{1001: 350, 1002: 350, 1003: 650}
+	for id := range wantStart {
+		if starts[id] != wantStart[id] || eng.done[id] != wantDone[id] {
+			t.Fatalf("copies started at %v and done at %v, want %v and %v", starts, eng.done, wantStart, wantDone)
+		}
 	}
 }

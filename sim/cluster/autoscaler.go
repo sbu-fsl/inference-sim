@@ -45,8 +45,8 @@ type ReplicaMetrics struct {
 	InFlightCount int
 	CostPerHour   float64 // $/hr from NodePool; used for CostPerReplica in VariantCapacity
 	// Latency fields are always zero in the current implementation (LatencyStats() was removed
-	// from buildRouterState() in #1382). Retained for future use if incremental latency
-	// tracking is added to buildRouterState.
+	// from buildClusterState() in #1382). Retained for future use if incremental latency
+	// tracking is added to buildClusterState.
 	TTFT                  float64 // μs — zero until first completion; Analyze() must guard against zero before dividing
 	DispatchRate          float64 // req/s — zero until first completion; Analyze() must guard against zero before dividing
 	ITL                   float64 // μs — zero until first completion; Analyze() must guard against zero before dividing
@@ -65,6 +65,10 @@ type ModelSignals struct {
 	Replicas                     []ReplicaMetrics // may be empty
 	PendingReplicaCount          int              // Loading instances with positive KV capacity, not yet routable
 	PendingTotalKvCapacityTokens int64            // sum of TotalKvCapacityTokens for all Loading instances of this model (zero-capacity instances excluded)
+	// Window is the last CollectorWindowSize ticks of this model's replica readings, oldest first,
+	// each with its time and sequence number (the WindowedCollector). Empty with no window; existing
+	// analyzers ignore it.
+	Window []WindowSample
 }
 
 // VariantCapacity is one variant's share of a model's total supply and demand.
@@ -103,6 +107,9 @@ type ScaleDecision struct {
 	ModelID string
 	Variant VariantSpec
 	Delta   int // +N = scale up by N replicas, -N = scale down by N replicas; never 0
+	// Utilization, RequiredCapacity and SpareCapacity are the analyzer's signals for the model at the
+	// tick that made the decision, filled in by the pipeline for the trace (#743).
+	Utilization, RequiredCapacity, SpareCapacity float64
 }
 
 // GPUInventory is a read-only view of available GPU capacity, passed to Engine.Optimize().
@@ -143,17 +150,17 @@ func (g GPUInventory) Variants() []VariantSpec {
 // Interfaces
 // ---------------------------------------------------------------------------
 
-// Collector observes RouterState and produces one ModelSignals per active model,
+// Collector observes ClusterState and produces one ModelSignals per active model,
 // grouping replicas by ModelID. Must not modify state, suppress valid models from output,
 // or apply business-logic thresholds. Structurally incomplete snapshots (empty Model, empty
 // GPUType, zero-capacity loading snapshots) may be skipped with a diagnostic log per FR-006.
-// Pure function: same RouterState always produces the same output (determinism).
+// Pure function: same ClusterState always produces the same output (determinism).
 type Collector interface {
-	Collect(state *sim.RouterState) []ModelSignals
+	Collect(state *sim.ClusterState) []ModelSignals
 }
 
 // Analyzer assesses capacity for one model. Name() returns a human-readable identifier.
-// Analyze() is called once per model per tick. Must not access RouterState, GPUInventory,
+// Analyze() is called once per model per tick. Must not access ClusterState, GPUInventory,
 // or any external state — only ModelSignals. Must not panic on empty Replicas slice.
 // Must guard against zero-valued fields (TTFT, DispatchRate) — these are zero until
 // first request completion; dividing by them without a guard will panic.
@@ -165,7 +172,7 @@ type Analyzer interface {
 
 // Engine optimizes replica allocation across all models given current GPU inventory.
 // Produces at most one ScaleDecision per ModelID per call. Must not emit both scale-up and
-// scale-down for the same ModelID. Must not access RouterState or ModelSignals directly.
+// scale-down for the same ModelID. Must not access ClusterState or ModelSignals directly.
 // Scale-up targets cheapest variant (CostPerReplica ascending); scale-down targets most
 // expensive variant (CostPerReplica descending). Map keys must be sorted before iteration (R2).
 type Engine interface {
@@ -236,8 +243,8 @@ func (p *autoscalerPipeline) tick(cs *ClusterSimulator, nowUs int64) {
 	}
 
 	// Stage 1: Collect — build ModelSignals for each active model.
-	routerState := buildRouterState(cs, nil)
-	modelSignals := p.collector.Collect(routerState)
+	clusterState := buildClusterState(cs, nil)
+	modelSignals := p.collector.Collect(clusterState)
 
 	// Stage 2: Analyze — run Analyzer once per model.
 	results := make([]AnalyzerResult, 0, len(modelSignals))
@@ -248,6 +255,15 @@ func (p *autoscalerPipeline) tick(cs *ClusterSimulator, nowUs int64) {
 	// Stage 3: Optimize — ask Engine for scale decisions.
 	inventory := cs.gpuInventory()
 	decisions := p.engine.Optimize(results, inventory)
+	for i := range decisions {
+		for _, r := range results {
+			if r.ModelID == decisions[i].ModelID {
+				decisions[i].Utilization, decisions[i].RequiredCapacity, decisions[i].SpareCapacity =
+					r.Utilization, r.RequiredCapacity, r.SpareCapacity
+				break
+			}
+		}
+	}
 
 	// Stage 4: Stabilization window gate — pass a decision only once its signal has been
 	// continuously present for ScaleUp/DownStabilizationWindowUs. Reset timer on signal loss.
@@ -286,7 +302,7 @@ func (p *autoscalerPipeline) tick(cs *ClusterSimulator, nowUs int64) {
 
 	filtered := make([]ScaleDecision, 0, len(decisions))
 	for _, d := range decisions {
-		// INV-19 (docs/contributing/standards/invariants.md#inv-19): every emitted
+		// INV-19 (.github/agent-prompts/standards/invariants.md#inv-19): every emitted
 		// ScaleDecision carries a non-zero Delta. Warn-and-skip is deliberate, not an
 		// oversight: a zero delta is inert (skipping it actuates nothing and leaves
 		// cluster state exactly as a correct engine would have). Note the skip happens BEFORE the
@@ -349,6 +365,12 @@ func (p *autoscalerPipeline) tick(cs *ClusterSimulator, nowUs int64) {
 		cs.schedule(&ScaleActuationEvent{At: actuationAt, Decisions: filtered}, &cs.autoscalerSender)
 	}
 
+	// The cluster autoscaler looks at the pools on every scaling tick (it also runs when a
+	// placement is queued): its scale-down policy needs a look when nothing is pending.
+	cs.runClusterAutoscaler()
+	// A model idle for the scale-to-zero period is drained (#909).
+	cs.checkScaleToZero()
+
 	// Stage 6: Schedule next ScalingTickEvent.
 	p.scheduleNextTick(cs, nowUs)
 }
@@ -366,7 +388,7 @@ func (p *autoscalerPipeline) scheduleNextTick(cs *ClusterSimulator, nowUs int64)
 		for _, v := range cs.inFlightRequests {
 			inFlight += v
 		}
-		if inFlight == 0 {
+		if inFlight == 0 && !cs.scaleToZeroPending() {
 			return // no more work; don't self-schedule
 		}
 	}

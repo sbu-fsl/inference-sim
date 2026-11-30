@@ -36,7 +36,7 @@ the LiteLLM proxy over its OpenAI-compatible `/chat/completions` surface.
 > `workflows`-scoped push (the delivery agent's token lacks the permission);
 > `scripts/deliver_qa_adjudicate_test.go` holds the contract over the live workflow.
 >
-> #1792 closes the round-0 completeness gap that the epic surfaced: the answerer had none of the
+> The answerer's issue and diff access closes the round-0 completeness gap that the epic surfaced: the answerer had none of the
 > tools needed to see the closing issue or the diff, so fixed policy question F1 ("does this fully
 > implement the issue?") was always a blocking `CANNOT_ANSWER` and the loop's qa-review could
 > never `PASS` from round 0. The answerer now carries the **same read-only `gh_issue`/`pr_diff`
@@ -181,7 +181,7 @@ prompt-injection surface into this LLM; the filter keeps only comments whose
 author holds write access (plus this repo's automation) and a read failure
 surfaces as an `COMMENT-READ-FAILED` marker rather than an empty thread. See the
 comment-text section in
-[docs/contributing/standards/agent-trust.md](../../docs/contributing/standards/agent-trust.md).
+[.github/agent-prompts/standards/agent-trust.md](../../.github/agent-prompts/standards/agent-trust.md).
 
 The tool loop has a finite budget (`MAX_TOOL_TURNS = 24`). Exhausting it is a
 normal outcome, not an error, so the loop **degrades instead of crashing**: it

@@ -35,7 +35,7 @@ type Metrics struct {
 	RequestTTFTs            map[string]float64 // list of all requests' TTFT
 	RequestITLs             map[string]float64 // list of all requests' ITL
 	RequestSchedulingDelays map[string]int64   // list of all requests' scheduling delays
-	AllITLs                 []int64            // list of all requests' ITL
+	AllITLs                 IntSeries          // list of all requests' ITL
 	RequestE2Es             map[string]float64 // list of all requests' latencies
 	RequestCompletionTimes  map[string]float64 // list of all requests' completion times in ticks
 	RequestStepCounters     []int              // list of all requests' num of steps between scheduled and finished
@@ -73,6 +73,10 @@ type Metrics struct {
 	KVThrashEvents                 int64
 	KVThrashOpportunities          int64
 
+	// Busy is the steps the instance's engine ran (#2081); see busy.go. Per instance: the
+	// aggregate holds none.
+	Busy BusyLedger
+
 	// Measured-window inputs of the --metrics-path aggregates (#1938); see
 	// metrics_measured.go. MeasuredWindow, when set, fixes the window's bounds (aiperf's
 	// profiling phase start and completion); nil derives them from the measured requests.
@@ -82,6 +86,13 @@ type Metrics struct {
 	// step_interval_* keep only measured requests completing in the window. AllITLs is
 	// therefore never reordered in place.
 	StepOwners []StepOwner
+	// ClientGaps is every completed request's client-observed inter-token series
+	// (Request.ClientTokenGaps), in append order, attributed to requests by StepOwners.
+	ClientGaps IntSeries
+	// ClientChunkGaps is every completed request's gaps between the chunks streamed to its
+	// client (Request.ClientITL: one per chunk after the first), in append order, attributed
+	// to requests by StepOwners. It is the registry's icl, vllm bench serve's ITL.
+	ClientChunkGaps IntSeries
 	// MeasuredContextOverflows and MeasuredFailures count measured requests that were never
 	// served (RecordUnserved).
 	MeasuredContextOverflows int
@@ -94,8 +105,10 @@ type Metrics struct {
 	// yet completed, summed over instances) as a step function: each sample holds from its
 	// time until the next. Set by the cluster on the aggregate; empty per instance.
 	InFlightSamples []InFlightSample
-	// KVCapacityTokensPerReplica is the smallest instance's GPU KV pool in tokens. Set by
-	// the cluster on the aggregate.
+	// KVCapacityTokensPerReplica is the smallest instance's GPU KV cache size in tokens, in the
+	// engine's own definition when it reports one (vLLM's start-up figure: the pool's requests at
+	// max_model_len times max_model_len, not blocks x block size; inference-sim#1969). Set by the
+	// cluster on the aggregate.
 	KVCapacityTokensPerReplica int64
 
 	// completions counts completions on this instance, so each completed request's
@@ -117,7 +130,7 @@ func (m *Metrics) recordCompletionOrder(id string, clock int64, outputTokens int
 	m.completions++
 	rm.completionSeq = m.completions
 	rm.completionClock = clock
-	rm.OutputTokens = outputTokens
+	rm.OutputTokens, rm.NumDecodeTokens = outputTokens, outputTokens
 	rm.completionOverheadTicks = overheadTicks
 	m.Requests[id] = rm
 }
@@ -127,7 +140,7 @@ func (m *Metrics) recordCompletionOrder(id string, clock int64, outputTokens int
 // another id -- a disaggregated parent completes when its decode sub-request does.
 func (rm RequestMetrics) WithCompletionOf(src RequestMetrics) RequestMetrics {
 	rm.completionSeq, rm.completionClock = src.completionSeq, src.completionClock
-	rm.OutputTokens, rm.emittedTokens = src.OutputTokens, src.emittedTokens
+	rm.OutputTokens, rm.NumDecodeTokens, rm.emittedTokens = src.OutputTokens, src.NumDecodeTokens, src.emittedTokens
 	rm.completionOverheadTicks, rm.timedOut = src.completionOverheadTicks, src.timedOut
 	return rm
 }
@@ -230,7 +243,6 @@ func NewMetrics() *Metrics {
 		CompletedRequests:       0,
 		RequestTTFTs:            make(map[string]float64),
 		RequestITLs:             make(map[string]float64),
-		AllITLs:                 []int64{},
 		RequestE2Es:             make(map[string]float64),
 		RequestCompletionTimes:  make(map[string]float64),
 		RequestSchedulingDelays: make(map[string]int64),
@@ -297,7 +309,7 @@ func (m *Metrics) BuildOutput(instanceID string) MetricsOutput {
 		output.E2EP99Ms = CalculatePercentile(sortedE2Es, 99)
 
 		// --- ITL Calculations --- (a sorted copy: AllITLs stays aligned with StepOwners)
-		sortedITLs := slices.Sorted(slices.Values(m.AllITLs))
+		sortedITLs := slices.Sorted(m.AllITLs.All)
 		output.ITLMeanMs = CalculateMean(sortedITLs)
 		output.ITLP90Ms = CalculatePercentile(sortedITLs, 90)
 		output.ITLP95Ms = CalculatePercentile(sortedITLs, 95)
@@ -440,4 +452,15 @@ func sortedRequestIDs(requests map[string]RequestMetrics) []string {
 	}
 	sort.Strings(ids)
 	return ids
+}
+
+// ClientCompletionTime is the instant the client has request id's whole response: its arrival
+// plus the latency the Result's row states (ClientLatencyTicks), which is before the completion
+// overhead. ok is false for a request that has not completed.
+func (m *Metrics) ClientCompletionTime(id string) (int64, bool) {
+	t, ok := m.RequestCompletionTimes[id]
+	if !ok {
+		return 0, false
+	}
+	return int64(t) - m.Requests[id].completionOverheadTicks, true
 }

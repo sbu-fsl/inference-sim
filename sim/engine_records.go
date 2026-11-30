@@ -8,10 +8,10 @@
 package sim
 
 import (
-	"maps"
+	"slices"
 
-	"github.com/inference-sim/blis-substrate/contracts/kernel"
-	"github.com/inference-sim/blis-substrate/contracts/vocab"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
+	"github.com/inference-sim/inference-sim/substrate/contracts/vocab"
 )
 
 // completion is one finished request's report values, computed by the engine.
@@ -50,6 +50,13 @@ type PrefixLookup struct {
 type EngineMetrics struct {
 	// PublishedAt is the simulated time (µs) at which these values were recorded.
 	PublishedAt int64
+	// Seq numbers the distinct states the driver has read, per engine, from 1 (DEV-4). Two
+	// states read at one instant, such as a step's state and the empty step after an abort at its
+	// end, share PublishedAt and differ in Seq, so a reader that caches by both never serves the
+	// first for the second. Two publications between two reads get one number: a reader sees only
+	// what it reads. The engine contract's Metrics carries only a time, so the driver assigns the
+	// number when the values it reads change.
+	Seq uint64
 	// Waiting is len(scheduler.waiting), including preempted requests (vllm:num_requests_waiting).
 	Waiting int
 	// Running is len(scheduler.running) (vllm:num_requests_running).
@@ -65,6 +72,13 @@ type EngineMetrics struct {
 	WaitingAdapters []string
 }
 
+// sameState reports whether o carries the same published values as m, whatever their Seq.
+func (m EngineMetrics) sameState(o EngineMetrics) bool {
+	return m.PublishedAt == o.PublishedAt && m.Waiting == o.Waiting && m.Running == o.Running &&
+		m.KVUsage == o.KVUsage && m.Preemptions == o.Preemptions &&
+		slices.Equal(m.RunningAdapters, o.RunningAdapters) && slices.Equal(m.WaitingAdapters, o.WaitingAdapters)
+}
+
 // KVEvent is a change to the set of block hashes an engine's prefix cache can serve, as vLLM
 // publishes it (a stored block, or a removed one). A GPU store carries the block's parent hash (""
 // for a first block) and its tokens.
@@ -77,6 +91,22 @@ type KVEvent struct {
 	// tier. A CPU event moves or drops one location of a block the GPU events introduced; it
 	// carries no parent or tokens, as vLLM's offloading events do not.
 	Tier string
+
+	// Cleared marks the engine dropping its whole cache (vLLM's AllBlocksCleared): every block
+	// stored before it is gone. Tier names the one tier cleared, "" for every tier. Nothing else
+	// is set.
+	Cleared bool
+	// LoRAID, LoRAName, ExtraKeys, CacheSalt, GroupIdx, SpecKind and SlidingWindow are the
+	// identity the engine published with a stored block (engine.KVEvent): the adapter, what was
+	// folded into the block's hash besides its tokens, and the KV-cache group. Empty or nil for
+	// an engine that does not say.
+	LoRAID        *int
+	LoRAName      string
+	ExtraKeys     []any
+	CacheSalt     string
+	GroupIdx      *int
+	SpecKind      string
+	SlidingWindow *int
 }
 
 // ServerSeriesOutput is the file-only server_series block.
@@ -135,9 +165,23 @@ type KernelPoolProvenance struct {
 	// enforces, and SkippedRuleFindings what they report on this scenario.
 	SkippedRules        []string      `json:"skipped_rules"`
 	SkippedRuleFindings []RuleFinding `json:"skipped_rule_findings"`
+	// Substitutions are the execution modes the cost model prices in place of the one the
+	// deployment states, machine-readable: a point with one is not priced in the mode it states,
+	// and a grade reads this list and not the assumptions' text. Absent when there is none.
+	Substitutions []Substitution `json:"substitutions,omitempty"`
 	// Routing is the pool's resolved expert-parallel routing imbalance: which layer
 	// supplied it, from which set and source, and why the default applied when it did.
 	Routing *RoutingRecord `json:"routing,omitempty"`
+}
+
+// Substitution is one execution mode priced in place of the stated one: Setting is the engine
+// setting (language_model_only), Stated what the deployment gives it ("unset" for an absent key),
+// Priced the value whose execution the cost model prices, and Reason what differs between the two.
+type Substitution struct {
+	Setting string `json:"setting"`
+	Stated  string `json:"stated"`
+	Priced  string `json:"priced"`
+	Reason  string `json:"reason"`
 }
 
 // RoutingRecord is the provenance of a pool's routing-imbalance resolution
@@ -198,18 +242,3 @@ type KVPrefixHit struct {
 	// 1059-1079, 3038-3050). 0: off.
 	ReplayTokens int64 `json:"replay_tokens,omitempty"`
 }
-
-// The scheduler and preemption policy names an engine accepts (--scheduler,
-// --preemption-policy, a policy bundle's), as the compatibility engine's scheduler names them.
-var (
-	validSchedulers         = map[string]bool{"": true, "fcfs": true, "priority-fcfs": true, "sjf": true, "reverse-priority": true}
-	validPreemptionPolicies = map[string]bool{"": true, "fcfs": true, "priority": true}
-)
-
-// SchedulerNameTable and PreemptionPolicyNameTable return copies of the name tables, so a caller
-// that edits one changes nothing here.
-func SchedulerNameTable() map[string]bool        { return maps.Clone(validSchedulers) }
-func PreemptionPolicyNameTable() map[string]bool { return maps.Clone(validPreemptionPolicies) }
-
-// IsValidScheduler returns true if name is a recognized scheduler.
-func IsValidScheduler(name string) bool { return validSchedulers[name] }

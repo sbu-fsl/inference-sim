@@ -5,6 +5,11 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/plan"
+
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
+
 	"github.com/inference-sim/inference-sim/sim"
 	"github.com/inference-sim/inference-sim/sim/trace"
 )
@@ -37,13 +42,17 @@ func (e *PrefillRoutingEvent) Execute(cs *ClusterSimulator) {
 	}
 
 	// Register as pending prefill completion for detection in event loop
-	cs.pendingPrefillCompletions[e.request.ID] = e.parentReq.ID
+	cs.setPendingPrefill(e.request.ID, e.parentReq.ID)
 
 	inst := cs.instanceByID(InstanceID(target))
 	if inst == nil {
 		panic(fmt.Sprintf("PrefillRoutingEvent: gateway chose unknown prefill instance %q", target))
 	}
 	cs.inFlightRequests[target]++
+	if params, ok := cs.p2pPrefillParams(e.parentReq); ok {
+		e.parentReq.P2P = true
+		e.request.KVTransferParams = params
+	}
 	inst.InjectRequestOnline(e.request, e.time)
 }
 
@@ -106,13 +115,7 @@ func (e *KVTransferStartedEvent) Execute(cs *ClusterSimulator) {
 	}
 
 	decodeInstID := string(e.parentReq.DecodeInstanceID)
-	var decodeInst *InstanceSimulator
-	for _, inst := range cs.instances {
-		if string(inst.ID()) == decodeInstID {
-			decodeInst = inst
-			break
-		}
-	}
+	decodeInst := cs.instanceByID(InstanceID(decodeInstID))
 
 	// Split diagnostics for the two failure modes: a nil instance is a
 	// programming error (the gateway chose an ID not in cs.instances);
@@ -132,6 +135,19 @@ func (e *KVTransferStartedEvent) Execute(cs *ClusterSimulator) {
 		e.dropAtStart(cs, NIXLDecodeNeverReceived)
 		return
 	}
+	if params, ok := cs.p2pDecodeParams(e.parentReq); ok {
+		// A p2p handoff (inference-sim/inference-sim#2439): the decode engine admits the request by its own scheduler (the
+		// P/D connector's rule below does not apply) and loads the prompt through its own p2p tier,
+		// from the prefill instance's CPU tier, whose stores wait for its fetch; the WRITEs are the
+		// prefill engine's transfers. The cluster's handoff moves nothing and ends at once.
+		decodeSubReq.KVTransferParams = params
+		e.parentReq.DecodeSubReq = decodeSubReq
+		cs.advanceRequest(e.parentReq.OriginalRequest, sim.LifecycleTransferring)
+		cs.transfersInitiated++
+		e.parentReq.TransferStartTime = e.time
+		cs.schedule(&KVTransferCompletedEvent{time: e.time, parentReq: e.parentReq}, &cs.kvConnectorSender)
+		return
+	}
 	// Whether the decode engine can ever take the prompt is the connector's rule
 	// (NIXLDecodeAccepts); one it cannot is rejected.
 	if !NIXLDecodeAccepts(e.parentReq.NumKVBlocks, decodeInst.TotalKVBlocks()) {
@@ -141,19 +157,50 @@ func (e *KVTransferStartedEvent) Execute(cs *ClusterSimulator) {
 		return
 	}
 	// The decode engine holds the handoff among its waiting handoffs and starts its pull by its
-	// own admission rule (INV-PD-9): startPull prices it when it starts.
+	// own admission rule (INV-PD-9): startPull runs it when it starts, already priced by the
+	// decode driver's Environment from the move the engine states. The engine learns where it
+	// pulls from only through the request, so the prefill instance's node and rack go with it.
 	if cs.remotePulls == nil {
 		cs.remotePulls = make(map[string]*ParentRequest)
 	}
 	cs.remotePulls[decodeSubReq.ID] = e.parentReq
 	e.parentReq.DecodeWaiting = decodeSubReq
-	decodeInst.AddRemote(decodeSubReq, e.time)
+	decodeInst.AddRemote(decodeSubReq, cs.pullSource(e.parentReq), e.time)
+}
+
+// handoffAter is an instance that can say where the KV it holds for a request sits.
+type handoffAter interface {
+	HandoffAt(req *sim.Request) *plan.Endpoint
+}
+
+// handoffPeer is where the decode engine pulls the request's KV from, in the prefill pool's
+// numbering: the node and rack its prefill engine says the KV sits at (engine.Handoff.At, the rank
+// that computed it when a data-parallel group spans nodes), else own, the prefill instance's own
+// endpoint, the first node of its group.
+func handoffPeer(pre handoffAter, sub *sim.Request, own plan.Endpoint) plan.Endpoint {
+	if pre != nil && sub != nil {
+		if at := pre.HandoffAt(sub); at != nil {
+			return *at
+		}
+	}
+	return own
+}
+
+// pullSource is handoffPeer for a parent request's prefill instance.
+func (cs *ClusterSimulator) pullSource(parent *ParentRequest) plan.Endpoint {
+	own := cs.config.InstanceEndpoint(parent.PrefillInstanceID)
+	pre := cs.instanceByID(InstanceID(parent.PrefillInstanceID))
+	if pre == nil {
+		return own
+	}
+	return handoffPeer(pre, parent.PrefillSubReq, own)
 }
 
 // startPull starts the transfer of a handoff whose pull an engine driven through engine.Engine
-// admitted at now, moving pulledTokens of its prompt, as serveDecodeKVWaiters does for the
-// compatibility engine's host loop.
-func (cs *ClusterSimulator) startPull(req *sim.Request, pulledTokens, now int64) {
+// admitted at now, moving blocks KV blocks (the engine's count of what the pull moves) and
+// demanding demand of the fabric (the
+// Environment's answer to the move the engine stated).
+func (cs *ClusterSimulator) startPull(req *sim.Request, _, blocks int64, demand kernel.TransferDemand, now int64) {
 	parent := cs.remotePulls[req.ID]
 	if parent == nil {
 		panic(fmt.Sprintf("startPull: %s is not a handoff waiting for its pull", req.ID))
@@ -171,8 +218,11 @@ func (cs *ClusterSimulator) startPull(req *sim.Request, pulledTokens, now int64)
 		return
 	}
 	parent.DecodeSubReq = req
-	parent.PulledKVBlocks = (pulledTokens + cs.config.BlockSizeTokens - 1) / cs.config.BlockSizeTokens
-	scheduleTransferCompletion(cs, parent, now)
+	cs.advanceRequest(parent.OriginalRequest, sim.LifecycleTransferring)
+	// The blocks are the engine's own count of what the pull moves (engine.Transfer.Blocks): the
+	// simulator does no KV block arithmetic.
+	parent.PulledKVBlocks = blocks
+	scheduleTransferCompletion(cs, parent, now, FlowOf(demand))
 }
 
 // dropAtStart records a drop-at-transfer-start outcome: decode pod
@@ -213,35 +263,54 @@ func (e *KVTransferStartedEvent) dropAtStart(cs *ClusterSimulator, outcome NIXLO
 // decode-side reservation fixtures. Production callers always reach
 // this via KVTransferStartedEvent.Execute after a successful decode-side
 // KV reservation.
-func scheduleTransferCompletion(cs *ClusterSimulator, parentReq *ParentRequest, startTime int64) {
+//
+// flow is the handoff's demand on the fabric, priced by the decode driver's Environment: the
+// cost model states the payload, the floor and the links, and the cluster owns only when the
+// handoff ends. Without contention every handoff takes its demand alone (AloneTicks, the
+// kernel's AloneTime in whole ticks), as if alone on the fabric; with it, the demand joins the
+// link arbiter, which decides when it completes.
+func scheduleTransferCompletion(cs *ClusterSimulator, parentReq *ParentRequest, startTime int64, flow Flow) {
 	cs.transfersInitiated++
 	parentReq.TransferStartTime = startTime
 
-	// The latency backend prices the handoff (NewClusterSimulator refuses a PD deployment
-	// without one). The KV moves in whole blocks, so the token count priced is the blocks'
-	// capacity. Without contention every handoff takes its price, as if alone on the fabric;
-	// with it, the handoff's demand joins the link arbiter, which decides when it completes.
 	numBlocks := parentReq.PulledKVBlocks
-	tokens := numBlocks * cs.config.BlockSizeTokens
-	duration := max(1, cs.config.PDTransferTime(tokens, parentReq.PrefillInstanceID, parentReq.DecodeInstanceID))
+	duration := AloneTicks(flow)
 	parentReq.TransferAloneTicks = duration
-	if cs.pdLinks != nil {
-		flow := cs.config.PDTransferDemand(tokens, parentReq.PrefillInstanceID, parentReq.DecodeInstanceID)
-		if alone := AloneTicks(flow); alone != duration {
-			// blis-schemas kernel.PDTransferDemand: alone, a demand costs exactly PDTransferTime.
-			panic(fmt.Sprintf("KV handoff of %s: its demand costs %d ticks alone but its price is %d; "+
-				"the latency backend breaks the PDTransferTime == PDTransferDemand.AloneTime law",
-				parentReq.ID, alone, duration))
-		}
+	if cs.pdContention {
 		cs.pdLinkFlows[cs.pdLinks.Start(startTime, flow)] = parentReq
 		logrus.Debugf("[cluster] KV transfer started for %s at %d: %d blocks, %d μs alone, sharing links with %d others",
 			parentReq.ID, startTime, numBlocks, duration, cs.pdLinks.InFlight()-1)
 		cs.scheduleLinkWake()
 		return
 	}
-	logrus.Debugf("[cluster] KV transfer started for %s: %d blocks, duration=%d μs (priced by the latency backend)",
+	logrus.Debugf("[cluster] KV transfer started for %s: %d blocks, duration=%d μs (priced by the Environment)",
 		parentReq.ID, numBlocks, duration)
 	cs.schedule(&KVTransferCompletedEvent{time: startTime + duration, parentReq: parentReq}, &cs.kvConnectorSender)
+}
+
+// tierCopy is an offload-tier copy in the link arbiter: the transfer and the instance that started it.
+type tierCopy struct {
+	// land reports the copy landed at the given tick.
+	land func(at int64)
+}
+
+// startTierCopy admits an offload-tier copy the instance's engine started at now to the link arbiter,
+// where it shares the links it crosses (the tier's device link and node, "tier/<device>/<direction>/
+// <node>") with the handoffs and the other copies in flight; it lands when the arbiter completes it.
+// A copy alone on its links takes its demand alone, as it does without the arbiter, to a whole tick
+// rounded up as a handoff's is (AloneTicks) rather than truncated (sim.TierTicks).
+func (cs *ClusterSimulator) startTierCopy(inst *InstanceSimulator, id engine.TransferID, demand kernel.TransferDemand, now int64) {
+	cs.admitTierFlow(demand, now, func(at int64) { inst.tierLanded(id, at) })
+}
+
+// admitTierFlow puts a tier copy's demand in the link arbiter at now; land is called when it completes.
+func (cs *ClusterSimulator) admitTierFlow(demand kernel.TransferDemand, now int64, land func(at int64)) {
+	cs.tierCopies++
+	if cs.tierLinkFlows == nil {
+		cs.tierLinkFlows = make(map[FlowID]tierCopy)
+	}
+	cs.tierLinkFlows[cs.pdLinks.Start(now, FlowOf(demand))] = tierCopy{land: land}
+	cs.scheduleLinkWake()
 }
 
 // scheduleLinkWake schedules the link arbiter's next drain or completion, superseding any wake
@@ -273,6 +342,11 @@ func (e *PDLinkWakeEvent) Execute(cs *ClusterSimulator) {
 		return
 	}
 	for _, id := range cs.pdLinks.Advance(e.time) {
+		if tc, ok := cs.tierLinkFlows[id]; ok {
+			delete(cs.tierLinkFlows, id)
+			tc.land(e.time)
+			continue
+		}
 		parent := cs.pdLinkFlows[id]
 		delete(cs.pdLinkFlows, id)
 		cs.schedule(&KVTransferCompletedEvent{time: e.time, parentReq: parent}, &cs.kvConnectorSender)
@@ -283,7 +357,16 @@ func (e *PDLinkWakeEvent) Execute(cs *ClusterSimulator) {
 // PDLinkPeakConcurrent is, per link, the most handoffs ever in flight on it together; nil when
 // contention is off.
 func (cs *ClusterSimulator) PDLinkPeakConcurrent() map[string]int {
-	if cs.pdLinks == nil {
+	if !cs.pdContention {
+		return nil
+	}
+	return cs.pdLinks.PeakConcurrent()
+}
+
+// TierLinkPeakConcurrent is, per link, the most transfers (tier copies and, with contention, handoffs)
+// ever in flight on it together; nil when no engine started a tier copy.
+func (cs *ClusterSimulator) TierLinkPeakConcurrent() map[string]int {
+	if cs.tierCopies == 0 {
 		return nil
 	}
 	return cs.pdLinks.PeakConcurrent()
@@ -336,13 +419,7 @@ func (e *KVTransferCompletedEvent) Execute(cs *ClusterSimulator) {
 	logrus.Debugf("[cluster] KV transfer completed for %s, promoting decode sub-req on decode pod %s",
 		e.parentReq.ID, decodeInstID)
 
-	var decodeInst *InstanceSimulator
-	for _, inst := range cs.instances {
-		if string(inst.ID()) == decodeInstID {
-			decodeInst = inst
-			break
-		}
-	}
+	decodeInst := cs.instanceByID(InstanceID(decodeInstID))
 
 	// Split diagnostics: nil instance = programming error (routing returned
 	// an ID not in cs.instances); non-routable = legitimate drain/terminate
@@ -420,6 +497,12 @@ func (e *KVTransferCompletedEvent) Execute(cs *ClusterSimulator) {
 	// Register decode sub-request so detectDecodeCompletions can stamp
 	// ParentRequest.CompletionTime and read DecodeSubReq.State/ProgressIndex
 	// for timeout detection and context accumulation.
-	cs.pendingDecodeCompletions[decodeSubReq.ID] = e.parentReq.ID
+	cs.setPendingDecode(decodeSubReq.ID, e.parentReq.ID)
+	cs.advanceRequest(e.parentReq.OriginalRequest, sim.LifecycleDecodeQueued)
+	if decodeSubReq.KVTransferParams != "" {
+		// A p2p handoff's decode is an ordinary request to its engine (p2pDecodeParams).
+		decodeInst.InjectRequestOnline(decodeSubReq, e.time)
+		return
+	}
 	decodeInst.InjectDecodeOnline(decodeSubReq, e.time)
 }

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	cengine "github.com/inference-sim/blis-vllm/compat/engine"
+	cengine "github.com/inference-sim/inference-sim/engines/vllm/core/runconfig"
 
 	"github.com/inference-sim/inference-sim/sim"
 	"github.com/inference-sim/inference-sim/sim/cluster"
@@ -162,14 +162,10 @@ func TestFastForwardIdle_DeadTimeoutsDoNotBlockIt(t *testing.T) {
 	for name, setup := range map[string]func(*cluster.DeploymentConfig, *Options){
 		"colocated": func(*cluster.DeploymentConfig, *Options) {},
 		"sessions":  func(*cluster.DeploymentConfig, *Options) { sessions = true },
-		"dp-lockstep": func(d *cluster.DeploymentConfig, _ *Options) {
-			*d = testDeployment(4)
-			d.DPLockstepRanks = 2
-		},
 		"disaggregated": func(d *cluster.DeploymentConfig, o *Options) {
 			*d = testDeployment(4)
 			d.PrefillInstances, d.DecodeInstances = 2, 2
-			d.PDTransferTime = func(tokens int64, _, _ cluster.InstanceID) int64 { return 50 + tokens/50 }
+			setPDPrice(d, func(tokens int64) int64 { return 50 + tokens/50 })
 			o.PodLabels = roleLabels
 			o.EPPFlags = append(o.EPPFlags, "--config-text="+pdConfig)
 		},

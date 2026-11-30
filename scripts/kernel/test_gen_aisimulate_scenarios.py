@@ -25,7 +25,7 @@ FAILURES = []
 # Engine-block keys the generator may write: the run's stated fields, the quantization the
 # corpus's precision column names, and max_model_len, derived from the workload.
 ALLOWED = {"quantization", "block_size", "gpu_memory_utilization", "enable_prefix_caching",
-           "speculative", "method", "num_spec_tokens", "max_model_len"}
+           "speculative_config", "method", "num_speculative_tokens", "max_model_len"}
 
 
 def ck(label, ok, detail=""):
@@ -81,7 +81,7 @@ def fixture_catalog() -> Path:
     """A catalog holding only the packaging lines this test reads.
 
     This repository carries no catalog, so the test states what the real entries say:
-    gb200-nvl72 and gb300 fix 4 per tray and 72 per rack (blis-substrate catalog/hardware/),
+    gb200-nvl72 and gb300 fix 4 per tray and 72 per rack (the substrate catalog/hardware/),
     and h200 fixes neither.
     """
     root = Path(tempfile.mkdtemp(prefix="gen-catalog-")) / "hardware"
@@ -113,20 +113,20 @@ def main() -> int:
        engine(sweep(stated={}), "enable_prefix_caching") is None)
     mtp = sweep("deepseek-v4-pro", stated={"speculative_method": "mtp", "num_speculative_tokens": 2})
     ck("a stated speculative config is written as stated",
-       (engine(mtp, "method"), engine(mtp, "num_spec_tokens")) == ("mtp", "2"))
+       (engine(mtp, "method"), engine(mtp, "num_speculative_tokens")) == ("mtp", "2"))
     ck("an unstated speculative config is left out",
        engine(sweep("deepseek-v4-pro", stated={}), "method") is None)
     ck("no batch cap, CUDA-graph mode or cache dtype is written",
        all(engine(sweep(stated={}), f) is None
-           for f in ("max_num_seqs", "max_num_batched_tokens", "cudagraph_mode", "cache_dtype")))
+           for f in ("max_num_seqs", "max_num_batched_tokens", "cudagraph_mode", "compilation_config", "kv_cache_dtype", "cache_dtype")))
     ck("max_model_len admits the workload",
        engine(sweep(), "max_model_len") == "32768")
     ck("precision fp4 is written as quantization nvfp4, bf16 as none",
        engine(sweep(precision="fp4"), "quantization") == "nvfp4"
        and engine(sweep(precision="bf16"), "quantization") is None)
-    ck("the scenario names engine {kind: vllm, version: 0.32.0}, and no engine_version",
-       re.search(r'^engine:\n  kind: vllm\n  version: "0.32.0"$', text(sweep()), re.M) is not None
-       and "engine_version" not in text(sweep()))
+    ck("the scenario names engine {kind: vllm}, and no version or engine_version",
+       re.search(r'^engine:\n  kind: vllm\n\n', text(sweep()), re.M) is not None
+       and "engine_version" not in text(sweep()) and "version:" not in text(sweep()))
     full = sweep("deepseek-v4-pro", stated={"block_size": 256, "gpu_memory_utilization": 0.9,
                                             "enable_prefix_caching": True,
                                             "speculative_method": "mtp",

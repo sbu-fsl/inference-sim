@@ -12,7 +12,7 @@ import (
 	"math"
 	"os"
 
-	"github.com/inference-sim/blis-substrate/contracts/kernel"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
 	"gopkg.in/yaml.v3"
 
 	"github.com/inference-sim/inference-sim/sim"

@@ -4,8 +4,10 @@
 package cluster
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 
 	"github.com/sirupsen/logrus"
@@ -25,9 +27,13 @@ type PlacementManager struct {
 	nodesByPool  map[string][]*Node // pool name → nodes in index order
 	gpusByID     map[string]*GPU    // all GPUs by ID (authoritative GPU-ID → node resolver, #1529)
 	pendingInsts []pendingInstance  // instances awaiting a Ready node
-	provisionRng *rand.Rand         // RNG for provisioning delays (subsystemNodeProvisioning)
-	loadingRng   *rand.Rand         // RNG for loading delays (subsystemInstanceLoading)
-	nextNodeIdx  map[string]int     // pool name → next sequential node index counter
+	// placedTP is the GPU count each placed instance asked for (its whole layout, not only tp), kept from the
+	// request so VerifyConservation compares it with what the nodes show. Entries leave with
+	// ReleaseInstance.
+	placedTP     map[InstanceID]int
+	provisionRng *rand.Rand     // RNG for provisioning delays (subsystemNodeProvisioning)
+	loadingRng   *rand.Rand     // RNG for loading delays (subsystemInstanceLoading)
+	nextNodeIdx  map[string]int // pool name → next sequential node index counter
 	// spanWarned latches true the first time an instance is placed across more than one
 	// node (#1529). Gates a one-time notice that the fleet contains a multi-node
 	// instance. Never reset.
@@ -41,11 +47,37 @@ type nodePoolState struct {
 
 // pendingInstance records an instance that could not be placed immediately.
 type pendingInstance struct {
-	id       InstanceID
-	model    string
-	gpuType  string
-	tpDegree int
-	simCfg   sim.InstanceConfig // per-instance simulator configuration
+	id          InstanceID
+	model       string
+	gpuType     string
+	tpDegree    int
+	gpus        int                // GPUs the instance reserves: its whole parallel layout
+	simCfg      sim.InstanceConfig // per-instance simulator configuration
+	requestedAt int64              // simulation time the placement was first requested
+}
+
+// ErrNoCapacity is wrapped by the error PlaceInstance returns when no Ready node has room for the
+// instance now. It says the request is satisfiable in principle and waits for capacity, unlike a
+// request no pool shape can ever hold.
+var ErrNoCapacity = errors.New("no capacity")
+
+// PendingPlacement is an instance placement that could not be satisfied because no Ready node had
+// room: it waits in the placement manager's queue and is retried, in arrival order, when a node
+// becomes Ready (#741). The cluster autoscaler reads the queue to decide how many nodes to add.
+type PendingPlacement struct {
+	ModelID string
+	Variant VariantSpec
+	// RequestedAt is the simulation time (microseconds) the placement was first requested.
+	RequestedAt int64
+}
+
+// Pending returns the queued placements in arrival order, as a copy.
+func (pm *PlacementManager) Pending() []PendingPlacement {
+	out := make([]PendingPlacement, len(pm.pendingInsts))
+	for i, p := range pm.pendingInsts {
+		out[i] = PendingPlacement{ModelID: p.model, Variant: NewVariantSpec(p.gpuType, p.tpDegree), RequestedAt: p.requestedAt}
+	}
+	return out
 }
 
 // placedInstance records a successfully placed instance with its node and GPU assignments.
@@ -53,6 +85,7 @@ type placedInstance struct {
 	id       InstanceID
 	nodeID   string
 	gpuIDs   []string
+	model    string             // the model the instance serves (empty: the cluster's)
 	gpuType  string             // gpu_type from the matched pool config
 	tpDegree int                // tensor-parallel degree from the pending instance request
 	simCfg   sim.InstanceConfig // per-instance simulator configuration
@@ -66,14 +99,16 @@ func NewPlacementManager(pools []NodePoolConfig, provisionRng, loadingRng *rand.
 		nodesByID:    make(map[string]*Node),
 		nodesByPool:  make(map[string][]*Node),
 		gpusByID:     make(map[string]*GPU),
+		placedTP:     make(map[InstanceID]int),
 		nextNodeIdx:  make(map[string]int),
 		provisionRng: provisionRng,
 		loadingRng:   loadingRng,
 	}
 
-	// Validate and store pools; check for duplicate names and duplicate GPU types.
+	// Validate and store pools; check for duplicate names. Two pools may share a gpu_type:
+	// an instance's cost is resolved from the pool its GPUs sit in (PlacedInstanceCostPerHour,
+	// #1549), never from a lookup by gpu_type.
 	seen := make(map[string]struct{})
-	seenGPUType := make(map[string]string) // gpu_type → first pool name that used it
 	for i := range pools {
 		if err := pools[i].IsValid(); err != nil {
 			panic(fmt.Sprintf("NewPlacementManager: pool[%d]: %v", i, err))
@@ -81,20 +116,7 @@ func NewPlacementManager(pools []NodePoolConfig, provisionRng, loadingRng *rand.
 		if _, dup := seen[pools[i].Name]; dup {
 			panic(fmt.Sprintf("NewPlacementManager: duplicate pool name %q", pools[i].Name))
 		}
-		// #1529: instances are matched to pools by gpu_type (PlaceInstance returns the
-		// matched gpu_type, and the three placement sites resolve cost_per_hour /
-		// gpu_memory_gib by first-match on that type). Two pools sharing a gpu_type but
-		// differing in cost or memory would make that lookup ambiguous — and the new
-		// nodes-spanned × cost_per_hour multiplier would then bill the wrong rate. Reject
-		// the ambiguity up front rather than silently pick the first pool. Making
-		// duplicate gpu_type legal (via pool-identity lookup) is tracked by #1543.
-		if first, dup := seenGPUType[pools[i].GPUType]; dup {
-			panic(fmt.Sprintf("NewPlacementManager: pools %q and %q share gpu_type %q — "+
-				"gpu_type must be unique across pools so cost/capacity resolve unambiguously (#1529)",
-				first, pools[i].Name, pools[i].GPUType))
-		}
 		seen[pools[i].Name] = struct{}{}
-		seenGPUType[pools[i].GPUType] = pools[i].Name
 		pm.pools = append(pm.pools, &nodePoolState{config: pools[i]})
 		pm.nodesByPool[pools[i].Name] = nil
 		pm.nextNodeIdx[pools[i].Name] = 0
@@ -179,23 +201,41 @@ func (pm *PlacementManager) FreeGPUCount(nodeID string) int {
 	return node.freeCount()
 }
 
-// VerifyConservation checks allocated + free == total for every node.
-// Returns nil if all nodes pass; a descriptive error on the first violation (INV-A).
-// Iterates nodes in sorted ID order for determinism (R2).
+// VerifyConservation checks INV-A, the per-instance law: for every placed instance, the number
+// of GPUs whose AllocatedTo names it equals the GPUs it asked for (its TPDegree), however the
+// placement spread them over nodes; and no GPU is allocated to an instance that is not placed.
+// The count is read from the nodes' GPUs and the expectation from the placement request, so a GPU
+// lost, duplicated or left behind by a release breaks the law. (allocated + free == total on a
+// node holds by construction, since both counts read the same slice, and checked nothing.)
+// Returns nil if the law holds; a descriptive error naming the first violation. Instances are
+// visited in sorted ID order for determinism (R2).
 func (pm *PlacementManager) VerifyConservation() error {
-	ids := make([]string, 0, len(pm.nodesByID))
-	for id := range pm.nodesByID {
-		ids = append(ids, id)
+	held := make(map[InstanceID]int, len(pm.placedTP))
+	for _, node := range pm.nodesByID {
+		for _, gpu := range node.GPUs {
+			if gpu.AllocatedTo != "" {
+				held[gpu.AllocatedTo]++
+			}
+		}
+	}
+	ids := make([]string, 0, len(pm.placedTP)+len(held))
+	for id := range pm.placedTP {
+		ids = append(ids, string(id))
+	}
+	for id := range held {
+		if _, placed := pm.placedTP[id]; !placed {
+			ids = append(ids, string(id))
+		}
 	}
 	sort.Strings(ids) // R2: deterministic iteration
-
-	for _, id := range ids {
-		node := pm.nodesByID[id]
-		allocated := node.allocatedCount()
-		free := node.freeCount()
-		if allocated+free != node.TotalGPUs {
-			return fmt.Errorf("INV-A violation on node %s: allocated=%d free=%d total=%d (sum=%d)",
-				node.ID, allocated, free, node.TotalGPUs, allocated+free)
+	for _, s := range ids {
+		id := InstanceID(s)
+		want, placed := pm.placedTP[id]
+		if !placed {
+			return fmt.Errorf("INV-A violation: %d GPU(s) are allocated to instance %s, which was never placed or was released", held[id], id)
+		}
+		if held[id] != want {
+			return fmt.Errorf("INV-A violation: instance %s asked for %d GPU(s) (TPDegree) and holds %d", id, want, held[id])
 		}
 	}
 	return nil
@@ -282,6 +322,7 @@ func (pm *PlacementManager) PlaceInstance(id InstanceID, model, gpuType string, 
 				gpu.AllocatedTo = id
 				resultIDs[i] = gpu.ID
 			}
+			pm.placedTP[id] = tpDegree
 			return node.ID, resultIDs, poolState.config.GPUType, nil
 		}
 	}
@@ -340,6 +381,7 @@ func (pm *PlacementManager) PlaceInstance(id InstanceID, model, gpuType string, 
 		// selectedNodes[0] is the lowest-index touched node (nodes walked in order) —
 		// report it as the primary node for bookkeeping/logging.
 		primaryNode := selectedNodes[0].ID
+		pm.placedTP[id] = tpDegree
 
 		// One-time notice that this fleet contains a multi-node instance. The latency model
 		// prices steps from the deployment it was built for, not from this placement, so a
@@ -372,7 +414,7 @@ func (pm *PlacementManager) PlaceInstance(id InstanceID, model, gpuType string, 
 			"it exceeds every pool's gpus_per_node but is not a whole multiple of it (multi-node TP requires "+
 			"tpDegree %% gpus_per_node == 0); this is unsatisfiable regardless of capacity", id, tpDegree, gpuTypeDisplay)
 	}
-	return "", nil, "", fmt.Errorf("PlaceInstance %s: no Ready node has %d free %s GPUs (single-node or whole-node spanning within a pool)", id, tpDegree, gpuTypeDisplay)
+	return "", nil, "", fmt.Errorf("PlaceInstance %s: %w: no Ready node has %d free %s GPUs (single-node or whole-node spanning within a pool)", id, ErrNoCapacity, tpDegree, gpuTypeDisplay)
 }
 
 // tpDegreeSatisfiableByShape reports whether SOME matching pool could, at full
@@ -452,6 +494,29 @@ func (pm *PlacementManager) InstanceCostPerHour(gpuIDs []string, poolCostPerHour
 	return poolCostPerHour * float64(span)
 }
 
+// PlacedInstanceCostPerHour is the hourly cost of an instance holding gpuIDs: distinct nodes
+// spanned × the cost_per_hour of the pool those GPUs belong to (#1549). The pool is read from
+// the GPUs themselves, so two pools that share a gpu_type but differ in price bill each of
+// their instances at their own price. An instance never spans pools (PlaceInstance), so the
+// first GPU names the pool; an unresolvable GPU set returns 0, as InstanceCostPerHour does.
+func (pm *PlacementManager) PlacedInstanceCostPerHour(gpuIDs []string) float64 {
+	if len(gpuIDs) == 0 {
+		return pm.InstanceCostPerHour(gpuIDs, 0)
+	}
+	gpu, ok := pm.gpusByID[gpuIDs[0]]
+	if !ok {
+		return pm.InstanceCostPerHour(gpuIDs, 0)
+	}
+	for _, p := range pm.pools {
+		if p.config.Name == gpu.PoolName {
+			return pm.InstanceCostPerHour(gpuIDs, p.config.CostPerHour)
+		}
+	}
+	logrus.Errorf("[cluster] PlacedInstanceCostPerHour: GPU %q names unknown pool %q — returning 0; "+
+		"this is a placement-path bug", gpu.ID, gpu.PoolName)
+	return 0
+}
+
 // ReleaseInstance returns GPUs allocated to id back to the free pool.
 // Returns error if no GPUs are found for id (R1: no silent data loss).
 // Checks for drain completion on EVERY node the instance's GPUs were freed from
@@ -476,6 +541,7 @@ func (pm *PlacementManager) ReleaseInstance(id InstanceID) error {
 	if !released {
 		return fmt.Errorf("ReleaseInstance %s: no GPUs found for this instance", id)
 	}
+	delete(pm.placedTP, id)
 
 	// Drain completion check per touched node, in sorted ID order for determinism
 	// (R2): each fired callback schedules a NodeDrainedEvent (and advances its sender's count),
@@ -558,6 +624,12 @@ func (pm *PlacementManager) MarkNodeTerminated(nodeID string) error {
 	}
 	transitionNode(node, NodeStateTerminated)
 	for _, gpu := range node.GPUs {
+		if id := gpu.AllocatedTo; id != "" {
+			// The instance no longer holds this GPU, so the law expects one fewer.
+			if pm.placedTP[id]--; pm.placedTP[id] <= 0 {
+				delete(pm.placedTP, id)
+			}
+		}
 		gpu.AllocatedTo = ""
 	}
 	// Clear drain callback if present to prevent memory leak when node is
@@ -596,16 +668,14 @@ func (pm *PlacementManager) RetryPendingInstances() []placedInstance {
 	i := 0
 	for i < len(pm.pendingInsts) && i < maxIter {
 		p := pm.pendingInsts[i]
-		nodeID, gpuIDs, matchedGPUType, err := pm.PlaceInstance(p.id, p.model, p.gpuType, p.tpDegree)
+		nodeID, gpuIDs, matchedGPUType, err := pm.PlaceInstance(p.id, p.model, p.gpuType, p.gpus)
 		if err == nil {
-			nowPlaced = append(nowPlaced, placedInstance{id: p.id, nodeID: nodeID, gpuIDs: gpuIDs, gpuType: matchedGPUType, tpDegree: p.tpDegree, simCfg: p.simCfg})
-			// Remove from pending: swap with last and shrink (R21).
-			// Swap-remove pattern: move last element to position i, then truncate.
-			// This is O(1) removal vs O(N) for shifting all elements left.
-			pm.pendingInsts[i] = pm.pendingInsts[len(pm.pendingInsts)-1]
-			pm.pendingInsts = pm.pendingInsts[:len(pm.pendingInsts)-1]
-			// Do NOT increment i — the element now at position i (previously last)
-			// needs to be checked in the next iteration.
+			nowPlaced = append(nowPlaced, placedInstance{id: p.id, nodeID: nodeID, gpuIDs: gpuIDs, model: p.model, gpuType: matchedGPUType, tpDegree: p.tpDegree, simCfg: p.simCfg})
+			// Remove from pending, keeping the rest in arrival order: placements are retried in
+			// the order they were requested (#741), so the queue is never reordered by a removal.
+			pm.pendingInsts = slices.Delete(pm.pendingInsts, i, i+1)
+			maxIter-- // the pass covers the placements that were queued when it began
+			// Do NOT increment i — the next placement has moved into position i.
 		} else {
 			i++
 		}
@@ -613,14 +683,22 @@ func (pm *PlacementManager) RetryPendingInstances() []placedInstance {
 	return nowPlaced
 }
 
-// AddPending registers an instance as pending (placement deferred until a node is ready).
+// AddPending registers an instance of tpDegree GPUs as pending (placement deferred until a node is ready).
 func (pm *PlacementManager) AddPending(id InstanceID, model, gpuType string, tpDegree int, simCfg sim.InstanceConfig) {
+	pm.AddPendingAt(id, model, gpuType, tpDegree, tpDegree, simCfg, 0)
+}
+
+// AddPendingAt is AddPending for an instance of tensor-parallel degree tpDegree that reserves gpus
+// GPUs (its whole tp x pp x pcp x dp layout), requested at simulation time at (microseconds).
+func (pm *PlacementManager) AddPendingAt(id InstanceID, model, gpuType string, tpDegree, gpus int, simCfg sim.InstanceConfig, at int64) {
 	pm.pendingInsts = append(pm.pendingInsts, pendingInstance{
-		id:       id,
-		model:    model,
-		gpuType:  gpuType,
-		tpDegree: tpDegree,
-		simCfg:   simCfg,
+		id:          id,
+		model:       model,
+		gpuType:     gpuType,
+		tpDegree:    tpDegree,
+		gpus:        gpus,
+		simCfg:      simCfg,
+		requestedAt: at,
 	})
 }
 

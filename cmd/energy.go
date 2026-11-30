@@ -45,7 +45,7 @@ func energySimConfig(tp int) *sim.EnergyConfig {
 		logrus.Fatalf("--energy-config: a data-parallel group steps its ranks together " +
 			"(sim/engine_driver_group.go), which the energy meter does not see yet")
 	}
-	if scenarioDisaggregated || kernelPDOpened != nil || prefillInstances > 0 || decodeInstances > 0 {
+	if kernelPDOpened != nil || prefillInstances > 0 || decodeInstances > 0 {
 		logrus.Fatalf("--energy-config: P/D disaggregated deployments are not supported yet " +
 			"(pools may differ in GPU count and the KV transfer is unpriced)")
 	}

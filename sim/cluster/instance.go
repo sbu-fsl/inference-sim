@@ -8,6 +8,10 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/plan"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
+
 	"github.com/inference-sim/inference-sim/sim"
 )
 
@@ -25,7 +29,7 @@ type InstanceSimulator struct {
 	onTransition func(*InstanceSimulator)
 	id           InstanceID
 	// drv is the instance's engine, driven through blis-schemas' engine.Engine contract: the
-	// engine its release builds (blis-vllm core/vllm for 0.32.0, compat/contract for 0.29/0.31).
+	// engine its release builds (engines/vllm/core/vllm for vLLM, engines/sglang for SGLang).
 	// nil only for an instance a test builds with no engine.
 	drv    *sim.EngineDriver
 	hasRun bool
@@ -42,7 +46,7 @@ type InstanceSimulator struct {
 	gpu              string            // GPU type used for this instance (set from pool gpu_type, or config.GPU)
 
 	// Phase 1C: hardware variant fields (set at placement time in cluster.go).
-	// Read by buildRouterState() into RoutingSnapshot for the autoscaler Collector.
+	// Read by buildClusterState() into InstanceStatus for the autoscaler Collector.
 	// GPUType is available via inst.GPU(); TPDegree and CostPerHour are autoscaler-specific.
 	TPDegree    int     // tensor-parallel degree; 0 = unplaced/unknown
 	CostPerHour float64 // $/hr from NodePool.CostPerHour; 0 = unplaced/free tier
@@ -62,6 +66,15 @@ func NewEngineInstance(id InstanceID, cfg sim.InstanceConfig, drv *sim.EngineDri
 // When NodePools are configured, this reflects the pool's gpu_type (authoritative).
 // When NodePools are absent, this reflects config.GPU (the CLI flag).
 func (i *InstanceSimulator) GPU() string { return i.gpu }
+
+// gpusHeld is the GPUs the instance occupies: those its node pool allocated to it, else its
+// tensor-parallel degree when it was not placed through a pool.
+func (i *InstanceSimulator) gpusHeld() int {
+	if len(i.allocatedGPUIDs) > 0 {
+		return len(i.allocatedGPUIDs)
+	}
+	return i.TPDegree
+}
 
 // Run executes the simulation to completion.
 // Delegates directly to wrapped Simulator.Run().
@@ -199,6 +212,20 @@ func (i *InstanceSimulator) TotalKvCapacityTokens() int64 {
 	return s.KVBlocksTotal * int64(s.KVBlockSize)
 }
 
+// ReportedKVCapacityTokens is the KV cache size the instance's engine reports in vLLM's own
+// definition (reportedKVTokens), for the Result's kv_capacity_tokens_per_replica. An engine that
+// reports none gives TotalKvCapacityTokens, the pool's blocks x block size. The scheduler, the
+// autoscaler and the saturation analyzer keep reading TotalKvCapacityTokens, which is the pool.
+func (i *InstanceSimulator) ReportedKVCapacityTokens() int64 {
+	if i.drv == nil {
+		return 0
+	}
+	if t, ok := reportedKVTokens(i.drv.Engine()); ok {
+		return t
+	}
+	return i.TotalKvCapacityTokens()
+}
+
 // KvTokensInUse returns current KV cache occupancy in tokens.
 // Returns 0 when the KV cache is not yet initialized.
 func (i *InstanceSimulator) KvTokensInUse() int64 {
@@ -215,6 +242,20 @@ func (i *InstanceSimulator) TotalKVBlocks() int64 {
 		return 0
 	}
 	return i.drv.Snapshot().KVBlocksTotal
+}
+
+// PerRankKVBlocks returns one data-parallel rank's usable KV cache blocks for this instance.
+// An instance holding a multi-rank DP group sums KVBlocksTotal across its ranks in Snapshot(),
+// so this divides by the group's rank count.
+func (i *InstanceSimulator) PerRankKVBlocks() int64 {
+	if i.drv == nil {
+		return 0
+	}
+	n := i.drv.Snapshot().KVBlocksTotal
+	if r, ok := i.drv.Engine().(interface{ Ranks() int }); ok && r.Ranks() > 1 {
+		return n / int64(r.Ranks())
+	}
+	return n
 }
 
 // PreemptionCount returns the cumulative number of preemption events on this instance.
@@ -276,26 +317,64 @@ func (i *InstanceSimulator) LatencyStats() InstanceLatencyStats {
 	// Compute ITL from RequestITLs (per-request average ITL in µs).
 	// Sort keys before accumulating to satisfy INV-6 determinism (R2).
 	// ITLSum is never populated by the simulator; RequestITLs is the authoritative source.
-	reqIDs := make([]string, 0, len(m.RequestITLs))
-	for id := range m.RequestITLs {
+	reqIDs := make([]string, 0, len(m.RequestE2Es))
+	for id := range m.RequestE2Es {
 		reqIDs = append(reqIDs, id)
 	}
 	sort.Strings(reqIDs)
 	// TTFT is derived from the same per-request samples (DEV-9): each completed request's
-	// entry in RequestTTFTs, which has no separate accumulator to drift from it (#1628).
+	// entry in RequestTTFTs, which has no separate accumulator to drift from it (#2093 states P/D preemption as a machine state).
 	var itlSum, ttftSum float64
+	itlCount := 0
 	for _, id := range reqIDs {
-		itlSum += m.RequestITLs[id]
+		if itl, ok := m.RequestITLs[id]; ok {
+			itlSum += itl
+			itlCount++
+		}
 		ttftSum += m.RequestTTFTs[id]
+	}
+	// A request with fewer than two output tokens has no ITL (#1894): the mean is over those
+	// that do.
+	itlMean := 0.0
+	if itlCount > 0 {
+		itlMean = itlSum / float64(itlCount)
 	}
 
 	return InstanceLatencyStats{
 		TTFT:         ttftSum / n,
-		ITL:          itlSum / n,
+		ITL:          itlMean,
 		DispatchRate: dispatchRate,
 		AvgInTokens:  float64(m.TotalInputTokens) / n,
 		AvgOutTokens: float64(m.TotalOutputTokens) / n,
 	}
+}
+
+// LatencyTotals returns the instance's cumulative completed-request totals (the windowed collector
+// differences them between ticks). The per-request samples are summed in sorted order (R2).
+func (i *InstanceSimulator) LatencyTotals() LatencyTotals {
+	if i.drv == nil {
+		return LatencyTotals{}
+	}
+	m := i.Metrics()
+	if m == nil || m.CompletedRequests == 0 {
+		return LatencyTotals{}
+	}
+	// TTFT is summed over every completed request, ITL over those that have a sample: a request
+	// with fewer than two output tokens has a TTFT and no ITL (#1894), as LatencyStats counts them.
+	ids := make([]string, 0, len(m.RequestE2Es))
+	for id := range m.RequestE2Es {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	t := LatencyTotals{Completed: m.CompletedRequests, InTokens: int64(m.TotalInputTokens), OutTokens: int64(m.TotalOutputTokens)}
+	for _, id := range ids {
+		t.TTFTSumUs += m.RequestTTFTs[id]
+		if itl, ok := m.RequestITLs[id]; ok {
+			t.ITLSumUs += itl
+			t.ITLCount++
+		}
+	}
+	return t
 }
 
 // MaxBatchSize returns the simulator's configured maximum number of concurrent requests
@@ -369,7 +448,7 @@ func (i *InstanceSimulator) ConsumeWarmUpRequest() {
 }
 
 // validInstanceTransitions maps valid source → target pairs for instance lifecycle.
-// This table IS INV-14 (see docs/contributing/standards/invariants.md#inv-14): the
+// This table IS INV-14 (see .github/agent-prompts/standards/invariants.md#inv-14): the
 // legal edge set, which is also monotone — every edge advances the instance along
 // Scheduling < Loading < WarmingUp < Active < Draining < Terminated and none regresses.
 // Adding a backward edge here fails TestInstanceStateMachine_NoBackwardTransitions.
@@ -430,6 +509,10 @@ func (i *InstanceSimulator) ReleaseHeldKV(req *sim.Request, now int64) {
 	i.drv.ReleaseHandoff(req, now)
 }
 
+// HandoffAt is where this instance's engine says req's held KV sits (engine.Handoff.At), in its
+// pool's numbering; nil when it states nothing.
+func (i *InstanceSimulator) HandoffAt(req *sim.Request) *plan.Endpoint { return i.drv.HandoffAt(req) }
+
 // KVBlocksOf returns the GPU blocks req holds on this instance (the store's own slice).
 func (i *InstanceSimulator) KVBlocksOf(req *sim.Request) []int64 {
 	return i.drv.HandoffBlocks(req) // the KV its engine holds for the pull (Result.Handoffs)
@@ -460,6 +543,10 @@ func (i *InstanceSimulator) DrainWaitQueue() []*sim.Request {
 	return i.drv.DrainWaiting(i.drv.Clock)
 }
 
+// Abandon drops every request this instance holds, for an IMMEDIATE drain (sim.EngineDriver.Abandon),
+// and returns how many.
+func (i *InstanceSimulator) Abandon(now int64) int { return i.drv.Abandon(now) }
+
 // EvictRequest removes a request from this instance due to gateway-level eviction.
 // Searches WaitQ first, then RunningBatch. Frees KV blocks if allocated.
 // Sets req.State to StateCompleted to prevent dangling TimeoutEvents from double-counting.
@@ -476,17 +563,37 @@ func (i *InstanceSimulator) EvictRequest(req *sim.Request, now int64) bool {
 }
 
 // AddRemote hands the instance's engine a decode sub-request whose transfer may start, at now
-// (sim.EngineDriver.AddRemote): the engine holds it and starts its pull by its own admission rule.
-func (i *InstanceSimulator) AddRemote(req *sim.Request, now int64) {
-	i.drv.AddRemote(req, now)
+// (sim.EngineDriver.AddRemote): the engine holds it and starts its pull by its own admission
+// rule, from the prefill instance at peer.
+func (i *InstanceSimulator) AddRemote(req *sim.Request, peer plan.Endpoint, now int64) {
+	i.drv.AddRemote(req, peer, now)
 }
 
-// setPullStarted installs the cluster's pricing of a pull the instance's engine starts.
-func (i *InstanceSimulator) setPullStarted(f func(req *sim.Request, pulledTokens, at int64)) {
+// setPullPriced installs the cluster's handling of a pull the instance's engine starts, which the
+// driver has already priced.
+func (i *InstanceSimulator) setPullPriced(f func(req *sim.Request, pulledTokens, blocks int64, demand kernel.TransferDemand, at int64)) {
 	if i.drv != nil {
-		i.drv.OnPullStarted = f
+		i.drv.OnPullPriced = f
 	}
 }
+
+// setTierPriced installs the cluster's handling of an offload-tier copy the instance's engine starts:
+// the copy joins the cluster's link arbiter, and the instance is told when it lands (TierLanded).
+func (i *InstanceSimulator) setTierPriced(f func(id engine.TransferID, demand kernel.TransferDemand, at int64)) {
+	if i.drv != nil {
+		i.drv.OnTierPriced = f
+	}
+}
+
+// setPeerWritePriced installs the cluster's handling of a WRITE to a peer: it joins the link arbiter.
+func (i *InstanceSimulator) setPeerWritePriced(f func(id engine.TransferID, request string, demand kernel.TransferDemand, at int64)) {
+	if i.drv != nil {
+		i.drv.OnPeerWritePriced = f
+	}
+}
+
+// tierLanded reports that the instance's tier copy id landed at now.
+func (i *InstanceSimulator) tierLanded(id engine.TransferID, now int64) { i.drv.TierLanded(id, now) }
 
 // UsedKVBlocks returns the KV blocks the instance's engine has allocated.
 func (i *InstanceSimulator) UsedKVBlocks() int64 {
@@ -532,6 +639,12 @@ func (i *InstanceSimulator) KVEventsRefusal() error {
 	return i.drv.KVEventsRefusal()
 }
 
+// KVEventsCarryIdentity reports whether the engine's KV events name the adapter of the blocks they
+// store (sim.EngineDriver.KVEventsCarryIdentity).
+func (i *InstanceSimulator) KVEventsCarryIdentity() bool {
+	return i.drv != nil && i.drv.KVEventsCarryIdentity()
+}
+
 // HasWork reports whether the engine has running or waiting requests.
 func (i *InstanceSimulator) HasWork() bool {
 	return i.drv.HasWork()
@@ -546,6 +659,12 @@ func (i *InstanceSimulator) BusyUntil() int64 {
 func (i *InstanceSimulator) SetCallbacks(onFirstToken func(*sim.Request, int64), onRequestDone func(*sim.Request, int64) []*sim.Request) {
 	i.drv.OnFirstToken = onFirstToken
 	i.drv.OnRequestDone = onRequestDone
+}
+
+// SetRunStateHook installs the callback that hears each time the engine starts running a
+// request or preempts it back to its queue (sim.EngineDriver.OnRunState).
+func (i *InstanceSimulator) SetRunStateHook(h func(req *sim.Request, running bool)) {
+	i.drv.OnRunState = h
 }
 
 // ForgetRequest drops a request's per-request record from the engine's metrics, for a request

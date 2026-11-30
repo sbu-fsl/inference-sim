@@ -27,7 +27,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 WORK = HERE / ".work"            # generated scenarios, workloads, traces (gitignored)
 DATA = HERE / ".data"            # downloaded ML.ENERGY files (gitignored)
-FINDINGS = HERE / "findings" / "blis-vllm-0.32"  # this base; findings/kernel-v0.3.0 holds study 1
+FINDINGS = HERE / "findings" / "vllm-0.34"  # the engine this build fixes (stack.json); findings.md's study 2 ran on blis-vllm 0.32
 RESULTS = FINDINGS / "h100"  # set per --gpu in main()
 
 # ML.ENERGY leaderboard data, pinned (github.com/ml-energy/leaderboard, public/data/models).
@@ -117,7 +117,7 @@ def points(data):
 def scenario(name, model, tp, max_num_seqs, mbt=8192, mml=20480, gpus_per_node=None):
     return f"""kind: Scenario
 name: {name}
-engine: {{kind: vllm, version: "0.32.0"}}
+engine: {{kind: vllm}}
 model: {model}
 coefficients: [cost-model-primitives, cost-model-collectives, cost-model-host-overheads, cost-model-attention, cost-model-recurrent, cost-model-memory]
 cluster:

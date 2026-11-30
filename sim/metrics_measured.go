@@ -32,12 +32,18 @@ type InFlightSample struct {
 	Count int
 }
 
-// StepOwner attributes the next Steps entries of Metrics.AllITLs to one completed request:
-// its phase and completion time, which decide whether its steps are in step_interval_*.
+// StepOwner attributes the next Steps entries of Metrics.AllITLs, the next ClientGaps entries
+// of Metrics.ClientGaps and the next ClientChunkGaps entries of Metrics.ClientChunkGaps to one
+// completed request: its phase and completion time, which decide whether its entries are in
+// step_interval_*, itl_* and icl_*.
 type StepOwner struct {
 	CompletionUs int64
 	Steps        int
-	Phase        Phase
+	// ClientGaps is how many entries of Metrics.ClientGaps the request holds.
+	ClientGaps int
+	// ClientChunkGaps is how many entries of Metrics.ClientChunkGaps the request holds.
+	ClientChunkGaps int
+	Phase           Phase
 }
 
 // The values of measured_window_source.
@@ -83,6 +89,9 @@ type MeasuredMetrics struct {
 	// Σ OSL / measured window (aiperf output_token_throughput_metrics.py:40-42), and where
 	// the window came from (WindowSourceExplicit or WindowSourceDerived; see MeasuredWindow).
 	OutputThroughputTokS float64 `json:"output_throughput_tok_s"`
+	// InputThroughputTokS is Σ prompt tokens of the same requests / the same window, the input
+	// half of InferenceX's total-token throughput.
+	InputThroughputTokS  float64 `json:"input_throughput_tok_s"`
 	MeasuredWindowS      float64 `json:"measured_window_s"`
 	MeasuredWindowSource string  `json:"measured_window_source"`
 
@@ -117,11 +126,22 @@ type measuredLatencies struct {
 	// stepP50 and stepP95 complete the step-interval series' percentiles for the Result
 	// document (the file keeps the mean, p90 and p99 it always wrote).
 	stepP50, stepP95 float64
+	// requestITLP95 completes the per-request ITL percentiles MeasuredMetrics keeps (mean, p50,
+	// p90, p99) for the per-instance measured_window block.
+	requestITLP95 float64
 	// itlCount and perUserCount are the samples behind request_itl_* and
 	// output_tok_per_user_mean, so a reader can tell a zero from no sample.
 	itlCount, perUserCount int
 	// stepCount is the number of step intervals behind the step-interval series.
 	stepCount int
+	// The client-observed inter-token latency series (Request.ClientTokenGaps): its mean, its
+	// percentiles and the number of gaps behind them.
+	clientITLMean, clientITLP50, clientITLP90, clientITLP95, clientITLP99 float64
+	clientITLCount                                                        int
+	// The gaps between the chunks streamed to the client (Metrics.ClientChunkGaps): their mean,
+	// percentiles and count.
+	clientICLMean, clientICLP50, clientICLP90, clientICLP95, clientICLP99 float64
+	clientICLCount                                                        int
 	// startUs and endUs bound the window the aggregates were computed over (0, 0 when it
 	// is empty).
 	startUs, endUs int64
@@ -146,11 +166,24 @@ type MeasuredSummary struct {
 	// StepIntervalP50Ms and StepIntervalP95Ms complete MeasuredMetrics' step-interval
 	// percentiles.
 	StepIntervalP50Ms, StepIntervalP95Ms float64
+	// RequestITLP95Ms completes MeasuredMetrics' per-request ITL (time per output token)
+	// percentiles.
+	RequestITLP95Ms float64
 	// RequestITLCount is the number of requests behind request_itl_* (output of two or more
 	// tokens), and PerUserCount those behind output_tok_per_user_mean (a positive ITL).
 	RequestITLCount, PerUserCount int
 	// StepIntervalCount is the number of step intervals behind the step-interval figures.
 	StepIntervalCount int
+	// The client-observed inter-token latency (the registry's itl): one gap between each two
+	// consecutive output tokens of a measured request completing in the window, tokens of one
+	// chunk sharing its arrival, and the number of gaps.
+	ClientITLMeanMs, ClientITLP50Ms, ClientITLP90Ms, ClientITLP95Ms, ClientITLP99Ms float64
+	ClientITLCount                                                                  int
+	// The client-observed inter-chunk latency (the registry's icl, vllm bench serve's ITL): one
+	// gap before each chunk after the first streamed to a measured request completing in the
+	// window, however many tokens the chunk carries, and the number of gaps.
+	ClientICLMeanMs, ClientICLP50Ms, ClientICLP90Ms, ClientICLP95Ms, ClientICLP99Ms float64
+	ClientICLCount                                                                  int
 	// WindowStartUs and WindowEndUs bound the window; both 0 when it is empty.
 	WindowStartUs, WindowEndUs int64
 }
@@ -183,6 +216,26 @@ func (m *Metrics) SummaryOver(include func(RequestMetrics) bool, startUs, endUs 
 	return summaryOf(out, lat)
 }
 
+// ClientITL is the client-observed inter-token latency over a set of requests: its mean,
+// percentiles and the number of gaps behind them, in ms.
+type ClientITL struct {
+	MeanMs, P50Ms, P90Ms, P95Ms, P99Ms float64
+	Count                              int
+}
+
+// ClientITLOver returns the client-observed inter-token latency (the registry's itl) of the
+// measured requests of m that completed by endUs (every one when endUs is not positive), as buildMeasured states it for the
+// whole: the gaps m's own engine streamed, so for an engine instance of a disaggregated pool the
+// gaps of the requests it decoded. A request of one token has no gap and contributes none.
+func (m *Metrics) ClientITLOver(endUs int64) ClientITL {
+	inWindow := func(completionUs int64) bool { return endUs <= 0 || completionUs <= endUs }
+	gaps := measuredOwned(m.ClientGaps, m.StepOwners, func(o StepOwner) int { return o.ClientGaps }, inWindow)
+	return ClientITL{
+		MeanMs: CalculateMean(gaps), P50Ms: CalculatePercentile(gaps, 50), P90Ms: CalculatePercentile(gaps, 90),
+		P95Ms: CalculatePercentile(gaps, 95), P99Ms: CalculatePercentile(gaps, 99), Count: len(gaps),
+	}
+}
+
 func summaryOf(out MeasuredMetrics, lat measuredLatencies) MeasuredSummary {
 	return MeasuredSummary{
 		MeasuredMetrics: out,
@@ -190,7 +243,12 @@ func summaryOf(out MeasuredMetrics, lat measuredLatencies) MeasuredSummary {
 		E2EMeanMs: lat.e2eMean, E2EP90Ms: lat.e2eP90, E2EP95Ms: lat.e2eP95, E2EP99Ms: lat.e2eP99,
 		CacheHitRate:      lat.cacheHitRate,
 		StepIntervalP50Ms: lat.stepP50, StepIntervalP95Ms: lat.stepP95,
+		RequestITLP95Ms: lat.requestITLP95,
 		RequestITLCount: lat.itlCount, PerUserCount: lat.perUserCount, StepIntervalCount: lat.stepCount,
+		ClientITLMeanMs: lat.clientITLMean, ClientITLP50Ms: lat.clientITLP50, ClientITLP90Ms: lat.clientITLP90,
+		ClientITLP95Ms: lat.clientITLP95, ClientITLP99Ms: lat.clientITLP99, ClientITLCount: lat.clientITLCount,
+		ClientICLMeanMs: lat.clientICLMean, ClientICLP50Ms: lat.clientICLP50, ClientICLP90Ms: lat.clientICLP90,
+		ClientICLP95Ms: lat.clientICLP95, ClientICLP99Ms: lat.clientICLP99, ClientICLCount: lat.clientICLCount,
 		WindowStartUs: lat.startUs, WindowEndUs: lat.endUs,
 	}
 }
@@ -236,14 +294,16 @@ func (m *Metrics) buildMeasured() (MeasuredMetrics, measuredLatencies) {
 	// perUser is summed in sorted order below, as every other mean is, so the aggregate is a
 	// function of the request set and not of the IDs it is iterated in (INV-13).
 	var ttfts, e2es, itls, gateway, perUser []float64
-	var outputTokens int64
+	var outputTokens, inputTokens int64
 	for _, id := range sortedRequestIDs(m.Requests) {
 		rm := m.Requests[id]
 		if !rm.Phase.Measured() {
 			continue
 		}
 		e2e := m.RequestE2Es[id]
-		completionUs := int64(m.RequestCompletionTimes[id])
+		// The instant the client has the response: its last content chunk, before the completion
+		// overhead (ClientLatencyTicks). The window runs over client instants, as the rows state them.
+		completionUs := int64(m.RequestCompletionTimes[id]) - rm.completionOverheadTicks
 		if rm.timedOut && e2e <= 0 {
 			continue // failed_requests (RecordTimeout)
 		}
@@ -266,8 +326,9 @@ func (m *Metrics) buildMeasured() (MeasuredMetrics, measuredLatencies) {
 		e2es = append(e2es, latency)
 		gateway = append(gateway, rm.GatewayQueueDelay*1e3) // ms -> ticks, as the helpers expect
 		outputTokens += int64(rm.OutputTokens)
+		inputTokens += int64(rm.NumPrefillTokens)
 		if m.MeasuredWindow == nil {
-			startUs = min(startUs, completionUs-int64(e2e))
+			startUs = min(startUs, completionUs-int64(rm.ClientLatencyTicks(e2e)))
 		}
 		if m.MeasuredWindow == nil || m.MeasuredWindow.EndUs <= 0 {
 			endUs = max(endUs, completionUs)
@@ -304,6 +365,7 @@ func (m *Metrics) buildMeasured() (MeasuredMetrics, measuredLatencies) {
 	out.RequestITLMeanMs = CalculateMean(itls)
 	out.RequestITLP50Ms = CalculatePercentile(itls, 50)
 	out.RequestITLP90Ms = CalculatePercentile(itls, 90)
+	lat.requestITLP95 = CalculatePercentile(itls, 95)
 	out.RequestITLP99Ms = CalculatePercentile(itls, 99)
 	out.InteractivityP50 = reciprocalPerSecond(out.RequestITLP50Ms)
 	out.InteractivityP90 = reciprocalPerSecond(out.RequestITLP90Ms)
@@ -322,6 +384,20 @@ func (m *Metrics) buildMeasured() (MeasuredMetrics, measuredLatencies) {
 	out.StepIntervalP90Ms = CalculatePercentile(steps, 90)
 	out.StepIntervalP99Ms = CalculatePercentile(steps, 99)
 	lat.stepCount = len(steps)
+	client := measuredOwned(m.ClientGaps, m.StepOwners, func(o StepOwner) int { return o.ClientGaps }, inWindow)
+	lat.clientITLMean = CalculateMean(client)
+	lat.clientITLP50 = CalculatePercentile(client, 50)
+	lat.clientITLP90 = CalculatePercentile(client, 90)
+	lat.clientITLP95 = CalculatePercentile(client, 95)
+	lat.clientITLP99 = CalculatePercentile(client, 99)
+	lat.clientITLCount = len(client)
+	chunks := measuredOwned(m.ClientChunkGaps, m.StepOwners, func(o StepOwner) int { return o.ClientChunkGaps }, inWindow)
+	lat.clientICLMean = CalculateMean(chunks)
+	lat.clientICLP50 = CalculatePercentile(chunks, 50)
+	lat.clientICLP90 = CalculatePercentile(chunks, 90)
+	lat.clientICLP95 = CalculatePercentile(chunks, 95)
+	lat.clientICLP99 = CalculatePercentile(chunks, 99)
+	lat.clientICLCount = len(chunks)
 	lat.stepP50 = CalculatePercentile(steps, 50)
 	lat.stepP95 = CalculatePercentile(steps, 95)
 
@@ -332,6 +408,7 @@ func (m *Metrics) buildMeasured() (MeasuredMetrics, measuredLatencies) {
 		lat.startUs, lat.endUs = startUs, endUs
 		out.MeasuredWindowS = float64(endUs-startUs) / 1e6
 		out.OutputThroughputTokS = float64(outputTokens) / out.MeasuredWindowS
+		out.InputThroughputTokS = float64(inputTokens) / out.MeasuredWindowS
 		out.InFlightRequestsMean, out.InFlightRequestsMax = inFlightOver(m.InFlightSamples, startUs, endUs)
 	}
 
@@ -354,14 +431,23 @@ func reciprocalPerSecond(ms float64) float64 {
 
 // measuredStepIntervals returns, sorted, the AllITLs entries of the measured requests whose
 // completion is in the window, walking all in step with its owners.
-func measuredStepIntervals(all []int64, owners []StepOwner, inWindow func(int64) bool) []int64 {
+func measuredStepIntervals(all IntSeries, owners []StepOwner, inWindow func(int64) bool) []int64 {
+	return measuredOwned(all, owners, func(o StepOwner) int { return o.Steps }, inWindow)
+}
+
+// measuredOwned is measuredStepIntervals for a series that StepOwners attributes by count:
+// Metrics.ClientGaps (count ClientGaps) or Metrics.ClientChunkGaps (count ClientChunkGaps). It
+// returns, sorted, the entries of the measured requests whose completion is in the window.
+func measuredOwned(all IntSeries, owners []StepOwner, count func(StepOwner) int, inWindow func(int64) bool) []int64 {
 	var out []int64
-	at := 0
+	cur := seriesCursor{s: all}
 	for _, o := range owners {
+		n := count(o)
 		if o.Phase.Measured() && inWindow(o.CompletionUs) {
-			out = append(out, all[at:at+o.Steps]...)
+			cur.take(n, func(piece []int64) { out = append(out, piece...) })
+		} else {
+			cur.take(n, nil)
 		}
-		at += o.Steps
 	}
 	slices.Sort(out)
 	return out
@@ -382,11 +468,11 @@ func inFlightOver(samples []InFlightSample, startUs, endUs int64) (float64, int)
 		if s.AtUs >= endUs {
 			break
 		}
-		area += float64(current) * float64(s.AtUs-at)
+		area += float64(float64(current) * float64(s.AtUs-at))
 		peak = max(peak, current)
 		current, at = s.Count, s.AtUs
 	}
-	area += float64(current) * float64(endUs-at)
+	area += float64(float64(current) * float64(endUs-at))
 	peak = max(peak, current)
 	return area / float64(endUs-startUs), peak
 }

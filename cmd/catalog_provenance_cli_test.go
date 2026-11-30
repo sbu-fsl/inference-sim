@@ -11,7 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/inference-sim/blis-substrate/contracts/spec/result"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/result"
 )
 
 // End-to-end data-record tests at the CLI seam (design §3.3, X8): `blis run` and `blis replay`
@@ -98,17 +98,12 @@ func setProvenanceRunVars(catalogDir, defaultsPath string) {
 	seed = provenanceSeed
 	simulationHorizon = provenanceHorizonUs
 	longPrefillTokenThreshold = 0
-	kvCPUBlocks = 0
-	kvOffloadThreshold = 0.9
-	kvTransferBandwidth = 100.0
-	kvTransferBaseLatency = 0
 	scheduler = "fcfs"
 	policyConfigPath = ""
 	maxModelLen = 0
 	traceLevel = "none"
 	counterfactualK = 0
 	workloadSpecPath = ""
-	lazyGeneration = false
 	requestTimeoutSecs = 300
 }
 

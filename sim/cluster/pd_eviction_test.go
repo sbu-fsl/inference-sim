@@ -1,7 +1,8 @@
 package cluster
 
 import (
-	cengine "github.com/inference-sim/blis-vllm/compat/engine"
+	cengine "github.com/inference-sim/inference-sim/engines/vllm/core/runconfig"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/plan"
 	"math"
 	"math/rand"
 	"testing"
@@ -14,6 +15,7 @@ import (
 // releases what that stage held (no KV remains allocated, no transfer is left to promote), and
 // keeps INV-1 and INV-PD-3 (every transfer started also completes).
 func TestEvict_DisaggregatedAtEachStage(t *testing.T) {
+	skipRetiredEngine(t, "queued/running split differs")
 	for _, tc := range []struct {
 		stage string
 		after int64 // eviction delay after dispatch (µs)
@@ -43,7 +45,7 @@ func TestEvict_DisaggregatedAtEachStage(t *testing.T) {
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
 			cfg := newTestDisaggDeploymentConfig(4, 2, 2)
-			cfg.PDTransferTime = func(int64, InstanceID, InstanceID) int64 { return 5_000_000 } // a long transfer
+			setPDPrice(&cfg, func(int64, plan.Endpoint, plan.Endpoint) int64 { return 5_000_000 }) // a long transfer
 			reqs := newTestRequests(4)
 			if tc.stage == "prefill" {
 				editEngine(&cfg, func(c *simConfig) { c.BatchConfig = cengine.NewBatchConfig(1, 2048, 0) })
@@ -100,6 +102,7 @@ func TestEvict_DisaggregatedAtEachStage(t *testing.T) {
 				t.Errorf("completed %d, still running %d; want every request evicted", m.CompletedRequests, m.StillRunning)
 			}
 			assertClusterINV1Conservation(t, cs, len(reqs), noRejections, tc.stage)
+			assertParentsHoldNoPromptTokens(t, cs)
 		})
 	}
 }

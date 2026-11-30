@@ -6,6 +6,7 @@ package workload
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/sirupsen/logrus"
 
@@ -89,6 +90,43 @@ type SessionManager struct {
 	followUpBudget int64 // max follow-ups to generate (only meaningful when budgetEnabled)
 	followUpCount  int64 // follow-ups generated so far
 	budgetEnabled  bool  // true once SetFollowUpBudget has been called
+}
+
+// SessionStates is the number of sessions in each state (INV-11).
+type SessionStates struct {
+	Total              int
+	Active             int // sessions that have not reached a terminal state
+	Completed          int
+	Cancelled          int
+	HorizonInterrupted int
+	BudgetExhausted    int
+}
+
+// Terminal is the number of sessions in a terminal state.
+func (s SessionStates) Terminal() int {
+	return s.Completed + s.Cancelled + s.HorizonInterrupted + s.BudgetExhausted
+}
+
+// States tallies the sessions by state. INV-11: when a run has ended and every session's rounds
+// have been settled, Active is zero and Total equals Terminal().
+func (sm *SessionManager) States() SessionStates {
+	var s SessionStates
+	for _, sess := range sm.sessions {
+		s.Total++
+		switch sess.state {
+		case sessionActive:
+			s.Active++
+		case sessionCompleted:
+			s.Completed++
+		case sessionCancelled:
+			s.Cancelled++
+		case sessionHorizonInterrupted:
+			s.HorizonInterrupted++
+		case sessionBudgetExhausted:
+			s.BudgetExhausted++
+		}
+	}
+	return s
 }
 
 // NewSessionManager creates a SessionManager from pre-generated session blueprints.
@@ -191,12 +229,7 @@ func (sm *SessionManager) OnComplete(req *sim.Request, tick int64) []*sim.Reques
 	rs := roundStreams(bp.Streams, sess.currentRound+1)
 
 	// Horizon guard (BC-19): don't generate follow-ups past horizon
-	var thinkTime int64
-	if bp.ThinkTimeSampler != nil {
-		thinkTime = int64(bp.ThinkTimeSampler.Sample(rs.Stream(purposeThinkTime)))
-	} else {
-		thinkTime = bp.ThinkTimeUs
-	}
+	thinkTime := bp.plannedThinkUs(sess.currentRound + 1)
 	arrivalTime := tick + thinkTime
 	if arrivalTime > bp.Horizon {
 		sess.state = sessionHorizonInterrupted
@@ -225,17 +258,12 @@ func (sm *SessionManager) OnComplete(req *sim.Request, tick int64) []*sim.Reques
 	newInputTokens := tokens(rs, purposeInputTokens, inputLen)
 	outputTokens := tokens(rs, purposeOutputTokens, outputLen)
 
-	// Context accumulation (BC-8): use ACTUAL generated output, not oracle OutputTokens.
-	// For length-capped requests, ProgressIndex - len(InputTokens) gives actual output count.
-	// A negative value is unreachable in normal flow (ProgressIndex always >= InputLen
-	// once prefill completes) but worth logging if it ever happens — it would indicate
-	// upstream accounting drift.
-	rawOutputLen := int(req.ProgressIndex) - int(req.InputLen())
-	if rawOutputLen < 0 {
-		logrus.Errorf("SessionManager.OnComplete: session %s round %d ProgressIndex=%d < InputLen=%d — clamping actualOutputLen to 0; upstream accounting drift",
-			req.SessionID, req.RoundIndex, req.ProgressIndex, req.InputLen())
-	}
-	actualOutputLen := max(rawOutputLen, 0)
+	// Context accumulation (BC-8): the context grows by the tokens the round emitted, which is the
+	// engine's token record (SIM-12), not a count recomputed from ProgressIndex. ProgressIndex
+	// stops one short of the prompt plus the output, because the first output token is charged to
+	// prefill completion, so InputLen subtracted from it was one token short for every round.
+	// A length-capped request emitted fewer tokens than the oracle slice holds.
+	actualOutputLen := max(req.GeneratedTokens, 0)
 
 	var inputTokens []sim.TokenID
 	if bp.ContextGrowth == "accumulate" {
@@ -309,19 +337,19 @@ func (sm *SessionManager) OnComplete(req *sim.Request, tick int64) []*sim.Reques
 				outTokens := req.OutputTokens
 				switch {
 				case actualOutputLen > len(outTokens):
-					// Over-cap defense: ProgressIndex accounting should never produce
+					// Over-cap defense: The token record should never produce
 					// an actualOutputLen exceeding the oracle output length. If it
 					// does, cancel the session — the upstream computation has
 					// drifted and continuing would propagate the corruption to every
 					// subsequent round. Better to terminate one session loudly than
 					// silently corrupt many.
-					logrus.Errorf("SessionManager.OnComplete: session %s round %d actualOutputLen=%d > len(OutputTokens)=%d — cancelling session to contain corruption (ProgressIndex accounting drift)",
+					logrus.Errorf("SessionManager.OnComplete: session %s round %d actualOutputLen=%d > len(OutputTokens)=%d — cancelling session to contain corruption (token record drift)",
 						req.SessionID, req.RoundIndex, actualOutputLen, len(outTokens))
 					sess.state = sessionCancelled
 					return nil
 				case actualOutputLen < len(outTokens):
 					outTokens = outTokens[:actualOutputLen]
-					logrus.Debugf("SessionManager.OnComplete: session %s round %d length-capped — accumulating %d/%d output tokens",
+					logrus.Debugf("SessionManager.OnComplete: session %s round %d accumulating %d of %d oracle output tokens",
 						req.SessionID, req.RoundIndex, actualOutputLen, len(req.OutputTokens))
 				}
 				sess.buf.Append(outTokens)
@@ -421,4 +449,41 @@ func (sm *SessionManager) CancelledSessions() int {
 		}
 	}
 	return n
+}
+
+// PlannedUnissued returns the rounds the sessions planned and never issued: for each session
+// with a fixed round count, the rounds after the last one generated. Every one of them ends not
+// started (SIM-8). A session with unlimited rounds planned none beyond those it generated. The
+// order is by session, then round, so a run's rows do not depend on map order (INV-6).
+func (sm *SessionManager) PlannedUnissued() []sim.PlannedRound {
+	ids := make([]string, 0, len(sm.sessions))
+	for id := range sm.sessions {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var out []sim.PlannedRound
+	for _, id := range ids {
+		sess := sm.sessions[id]
+		bp := sess.blueprint
+		if bp.UnlimitedRounds {
+			continue
+		}
+		var think int64
+		for r := sess.currentRound + 1; r < bp.MaxRounds; r++ {
+			think += bp.plannedThinkUs(r)
+			out = append(out, sim.PlannedRound{ThinkUs: think, ID: fmt.Sprintf("session_%s_round_%d_unissued", bp.SessionID, r),
+				SessionID: bp.SessionID, RoundIndex: r, Model: bp.Model, Adapter: bp.Adapter,
+				SLOClass: bp.SLOClass, TenantID: bp.TenantID})
+		}
+	}
+	return out
+}
+
+// plannedThinkUs is the think time the plan gives the client before round r: the draw the round
+// would have made from its own stream, or the constant.
+func (bp *SessionBlueprint) plannedThinkUs(r int) int64 {
+	if bp.ThinkTimeSampler != nil {
+		return int64(bp.ThinkTimeSampler.Sample(roundStreams(bp.Streams, r).Stream(purposeThinkTime)))
+	}
+	return bp.ThinkTimeUs
 }

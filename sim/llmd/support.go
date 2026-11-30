@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/inference-sim/blis-substrate/contracts/embed"
+	embed "github.com/llm-d/llm-d-router/blisembed"
 
 	"github.com/inference-sim/inference-sim/sim/cluster"
 )
@@ -36,6 +36,12 @@ var supported = map[string]bool{
 	// Its TTFT load gate reads the in-flight load (inflight-load-producer) on its default source;
 	// the fork refuses the latency-predictor source.
 	"prefix-cache-affinity-filter": true,
+	// Drops an endpoint over a threshold on signals BLIS already produces: the EPP's in-flight
+	// load (active-requests, from the inflight-load-producer) and the engine's running requests,
+	// waiting queue and KV-cache utilization (server.go publishes all three). It reads no
+	// predicted latency or other signal BLIS cannot produce (#2205). StabilityAlpha in the fork,
+	// so a scenario using it states --allow-experimental-plugins in router.epp_flags.
+	"utilization-filter": true,
 	// scorers
 	"queue-scorer":                 true,
 	"kv-cache-utilization-scorer":  true,
@@ -58,6 +64,11 @@ var supported = map[string]bool{
 	// The engines publish vLLM's KV-cache events, ingested synchronously by the hosted producer
 	// (sim/llmd/kvevents.go); checkPrecisePrefix refuses the configurations it cannot host.
 	"precise-prefix-cache-producer": true,
+	// Session affinity: a multi-turn client sends its session id as the plugins read it, and echoes the
+	// token the router writes on its responses (session.go).
+	"session-affinity-scorer": true,
+	"session-affinity-filter": true,
+	"session-id-producer":     true,
 	// admission
 	"probabilistic-admitter": true,
 	// saturation detectors
@@ -95,9 +106,6 @@ var supported = map[string]bool{
 // signalReasons give, for plugin types BLIS's signal policy refuses, why: a signal the simulated
 // engines or workload do not produce. The fork gives the reasons of the types it cannot host.
 var signalReasons = map[string]string{
-	"session-affinity-scorer":                   "the simulated workload sends no session header",
-	"session-affinity-filter":                   "the simulated workload sends no session header",
-	"session-id-producer":                       "the simulated workload sends no session header",
 	"mm-embeddings-cache-producer":              "the simulated workload carries no multimodal inputs",
 	"mm-embeddings-cache-scorer":                "the simulated workload carries no multimodal inputs",
 	"p2p-source-producer":                       "peer KV pulls are not modeled by the simulated engines",
@@ -120,6 +128,7 @@ var signalReasons = map[string]string{
 	"endpoint-attribute-weight-scorer":          "the simulated pods carry no custom endpoint attributes",
 	"label-producer":                            "the simulated pods carry no custom endpoint attributes",
 	"endpoint-pin-screener":                     "its request headers are not produced by the simulated workload",
+	"disaggregatedset-rollout-screener":         "the simulated pods carry no DisaggregatedSet name, revision and role labels, which it reads",
 	"multicluster-approx-prefix-cache-producer": "multi-cluster routing is not simulated",
 	"multicluster-kv-cache-utilization-scorer":  "multi-cluster routing is not simulated",
 	"multicluster-metrics-data-source":          "multi-cluster routing is not simulated",

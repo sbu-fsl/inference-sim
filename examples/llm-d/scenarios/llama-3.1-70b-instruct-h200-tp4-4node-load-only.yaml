@@ -1,7 +1,7 @@
 # testdata/scenarios/llama-3.1-70b-instruct-h200-tp4-4node.yaml routed by examples/llm-d/load-only.yaml.
 kind: Scenario
 name: llama-3.1-70b-instruct-h200-tp4-4node
-engine_version: "0.32.0"
+engine: {kind: vllm}
 
 model: llama-3.1-70b-instruct
 coefficients: [cost-model-primitives, cost-model-collectives, cost-model-host-overheads, cost-model-attention, cost-model-recurrent, cost-model-memory]
@@ -25,13 +25,13 @@ pools:
       enable_expert_parallel: false
     engine:
       quantization: fp8
-      cache_dtype: fp8
+      kv_cache_dtype: fp8
       block_size: 16
       max_num_batched_tokens: 8192
       max_num_seqs: 256
       max_model_len: 32768
-      cudagraph_mode: PIECEWISE
       gpu_memory_utilization: 0.9
+      compilation_config: {cudagraph_mode: PIECEWISE}
 
 router:
   endpoint_picker_config: ../load-only.yaml

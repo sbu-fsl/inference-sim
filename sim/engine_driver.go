@@ -15,11 +15,21 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/inference-sim/blis-substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/env"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/plan"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
 )
 
 // EngineDriverConfig is the host side of an engine-driven instance.
 type EngineDriverConfig struct {
+	// Environment is the cost model the driver asks what each transfer the engine starts
+	// demands of the fabric (design 6.2, 6.3): for every engine.Transfer in a batch's
+	// TransfersStarted the driver calls env.DemandFor(Environment, engine.Plan(), t), so an
+	// offload-tier copy and a P/D pull are priced by one path, from the Move the engine states.
+	// Required by an engine that starts a transfer, which must also implement engine.Planned;
+	// an engine that starts none may leave it nil.
+	Environment env.Environment
 	// Horizon ends the run: no event after it runs.
 	Horizon int64
 	// PostDecodeFixedOverhead is the host's fixed per-request work at completion, in µs (the
@@ -59,6 +69,16 @@ type EngineDriverConfig struct {
 	// steps in a row emit no token and finish no request while the engine holds work. Zero
 	// means DefaultStallSteps.
 	StallSteps int
+	// StreamInterval is the API server's stream_interval (vllm/config/scheduler.py:213@5df63a72):
+	// the client is sent a request's tokens in groups, not at every step. Zero and one deliver
+	// at every step. Above one, the client sees the first output at once, then a group each time
+	// StreamInterval tokens have accumulated since the last, and what is left when the request
+	// finishes (RequestState.make_request_output, vllm/v1/engine/output_processor.py:324-343@5df63a72,
+	// streaming in delta mode). What the client is sent is Request.ClientFirstTokens,
+	// ClientITL and ClientChunk at every value, and the Result's itl_* series is read from them. The
+	// engine's steps, sampling, TTFT, end-to-end latency and per-step ITL entries (Request.ITL)
+	// are as without it.
+	StreamInterval int
 	// Energy, when non-nil, meters the instance's GPU energy (sim/energy.go). nil is inert:
 	// no meter is built and output is byte-identical (INV-6).
 	Energy *EnergyConfig
@@ -70,13 +90,19 @@ type EngineDriverConfig struct {
 // chunks is about 20,000 steps).
 const DefaultStallSteps = 1_000_000
 
-// EngineDriver drives one engine.Engine from the host's event loop. It is the 0.32.0 engine's
+// EngineDriver drives one engine.Engine from the host's event loop. It is the 0.33.0 engine's
 // counterpart of Simulator: the same events reach it (arrivals, steps, timeouts), and it records
 // the same report, but every engine decision is the engine's, through the contract only.
 type EngineDriver struct {
 	eng    engine.Engine
 	cfg    EngineDriverConfig
 	energy *EnergyMeter // nil when energy metering is off
+
+	// lastEM is the last metrics state EngineMetricsAt returned and emSeq its publication number
+	// (EngineMetrics.Seq); emSeen is false until the first.
+	lastEM EngineMetrics
+	emSeq  uint64
+	emSeen bool
 
 	Clock   int64
 	Horizon int64
@@ -100,6 +126,12 @@ type EngineDriver struct {
 	// direction: vLLM's CPU offload worker runs stores and loads on separate handlers, each
 	// chaining its own transfers (startTierTransfer).
 	tierFreeAt map[engine.TransferKind]int64
+	// tierQueue, tierRunning and tierOf serve a host that shares link capacity among tier copies
+	// (OnTierPriced): the copies waiting for their kind's stream, the copy each stream runs, and the
+	// kind of each copy in flight.
+	tierQueue   map[engine.TransferKind][]queuedTier
+	tierRunning map[engine.TransferKind]bool
+	tierOf      map[engine.TransferID]engine.TransferKind
 	// recentStages are the last pipelined runner steps, newest last, at most one per stage: each
 	// one's sampling requests, the requests its schedule freed and when it leaves the last stage
 	// (timeBatch's T-pp dependency). Through an engine that counts its runner steps (RunnerSteps)
@@ -121,14 +153,21 @@ type EngineDriver struct {
 	unserved map[string]bool
 	// pendingWake is the wake the engine last reported (0 = none).
 	pendingWake *driverWakeEvent
-	// renderer is the host's API-server render stage (INV-R1), nil when the front end is inert.
-	renderer *Renderer
+	// stage is the queue requests wait in before the engine admits them (INV-R1), nil when the
+	// engine states none; admissionPlan is the plan its shape came from, which prices a request's
+	// demand on it.
+	stage         *AdmissionStage
+	admissionPlan plan.PoolPlan
 	// stepPending is set while a step is queued for after the current instant's arrivals.
 	stepPending bool
 
 	// OnRequestDone and OnFirstToken are the cluster's callbacks, as on Simulator.
 	OnRequestDone func(req *Request, tick int64) []*Request
 	OnFirstToken  func(req *Request, at int64)
+	// OnRunState tells the cluster each time the engine starts running a request (running true)
+	// or preempts it back to its queue (running false), the transitions of SIM-8's machine that
+	// only the engine sees. Nil for a driver used without a cluster.
+	OnRunState func(req *Request, running bool)
 
 	stepIdx int
 	// preEventClock is the clock before the event running now (a group's dummy-only step restores
@@ -139,12 +178,29 @@ type EngineDriver struct {
 
 	// P/D handoffs (engine_driver_handoff.go): remote are the decode sub-requests the engine
 	// holds before their pull lands, pulls the pulls in flight, and holds the KV the engine keeps
-	// for a peer's pull, all by request ID. OnPullStarted is the host's pricing of a pull the
-	// engine started, at the instant it started.
-	remote        map[string]*Request
-	pulls         map[string]engine.TransferID
-	holds         map[string]engine.Handoff
-	OnPullStarted func(req *Request, pulledTokens int64, at int64)
+	// for a peer's pull, all by request ID. OnPullPriced receives a pull the engine started,
+	// already priced: its demand on the fabric (the Environment's answer to the engine's Move),
+	// which the host shares among the pulls in flight and completes (LandRemote). The driver
+	// prices; the host only decides when the pull ends.
+	remote       map[string]*Request
+	pulls        map[string]engine.TransferID
+	holds        map[string]engine.Handoff
+	OnPullPriced func(req *Request, pulledTokens, blocks int64, demand kernel.TransferDemand, at int64)
+	// OnTierPriced, when set, receives an offload-tier copy at the instant it starts moving, with
+	// its demand on the fabric: the host shares link capacity among the copies and the pulls in
+	// flight, and reports the copy landed (TierLanded). Copies of one kind still move one after
+	// another, as the engine's stream does. Unset, a copy takes its demand alone (TierTicks).
+	OnTierPriced func(id engine.TransferID, demand kernel.TransferDemand, at int64)
+	// OnPeerWritePriced, when set, receives an engine's WRITE to a peer at the instant it starts,
+	// with its demand: the host shares link capacity with it and reports it landed
+	// (PeerWriteLanded). request is the request the WRITE serves (engine.Transfer.Request): for a
+	// disaggregated handoff over the p2p tier, the kv_request_id the orchestrator allocated. Unset,
+	// a WRITE takes its demand alone (TierTicks).
+	OnPeerWritePriced func(id engine.TransferID, request string, demand kernel.TransferDemand, at int64)
+	// peerRouter carries the engine's peer messages (engine.Peered); peerWrites are the WRITEs in
+	// flight through OnPeerWritePriced.
+	peerRouter PeerRouter
+	peerWrites map[engine.TransferID]bool
 
 	// stalledSteps counts the steps since one last emitted a token or finished a request, and
 	// stallErr is the watchdog's error once the count passes the limit (SIM-7).
@@ -153,19 +209,27 @@ type EngineDriver struct {
 
 	// A data-parallel group with one instance per rank (engine_driver_group.go): leader is rank
 	// 0's driver for a member, nil for the leader or an engine of its own; members are the
-	// leader's other ranks' drivers, in rank order.
-	leader  *EngineDriver
-	members []*EngineDriver
+	// leader's other ranks' drivers, in rank order. groupInFlight are the leader's lockstep steps
+	// scheduled and not yet completed, oldest first (the group analog of inFlight): the leader
+	// keeps each step's batch in flight and completes it at its step's end (driverGroupStepEnd),
+	// mirroring the normal driver's inFlight/driverStepEnd.
+	leader        *EngineDriver
+	members       []*EngineDriver
+	groupInFlight []groupBatch
 }
 
 type driverReq struct {
 	req *Request
+	// timeout is the request's pending client-deadline event, nil without one (dropReq).
+	timeout *driverTimeoutEvent
 	// prefillLen is the runner's prefill_len for the request, its prompt plus the outputs before
 	// its last admission (states.py:104-110@5df63a72); 0 until the driver times a batch for it.
 	prefillLen   int
 	scheduledIdx int
 	lastEnd      int64 // the end of the last step that emitted a token for the request
 	emitted      int
+	sent         int     // tokens delivered to the client (StreamInterval groups them)
+	clientEnd    int64   // the end of the step that delivered the last of them
 	acceptCarry  float64 // the fraction of an accepted draft the request is owed
 	resumed      bool    // preempted after its first token, not yet emitting again
 	lookedUp     bool    // its first admission's prefix-cache lookup is recorded
@@ -184,46 +248,41 @@ type stagedBatch struct {
 	end         int64
 }
 
-// NewEngineDriver wraps an engine for the host's event loop, with an inert front end: a
-// request's QueueingTime is an uncontended delay.
+// NewEngineDriver wraps an engine for the host's event loop. When the engine is Planned and its
+// plan states an admission queue (plan.HostPlan.Admission), requests queue on it (INV-R1).
 func NewEngineDriver(eng engine.Engine, cfg EngineDriverConfig) *EngineDriver {
-	return &EngineDriver{eng: eng, cfg: cfg, Horizon: cfg.Horizon, Metrics: NewMetrics(),
+	d := &EngineDriver{eng: eng, cfg: cfg, Horizon: cfg.Horizon, Metrics: NewMetrics(),
 		reqs: map[string]*driverReq{}}
+	m, err := NewEnergyMeter(cfg.Energy, eng)
+	if err != nil {
+		// The CLI checks the same config first (cmd/engine_driver_build.go), so a user sees a named error.
+		panic(fmt.Sprintf("engine driver: %v", err))
+	}
+	d.energy = m
+	// The engine states the admission queue in its plan; an engine that states none, or one with
+	// no servers, has requests wait only their delay.
+	if p, ok := eng.(engine.Planned); ok {
+		d.admissionPlan = p.Plan()
+		if q := d.admissionPlan.Host.Admission; q.Enabled() {
+			stage, err := NewAdmissionStage(q)
+			if err != nil {
+				panic(fmt.Sprintf("engine driver: the engine's admission queue: %v", err))
+			}
+			d.stage = stage
+		}
+	}
+	return d
 }
 
 // EnergyMeter is the driver's energy meter, nil when metering is off.
 func (d *EngineDriver) EnergyMeter() *EnergyMeter { return d.energy }
 
-// NewEngineDriverWithFrontend wraps an engine behind the host's API-server front end, the
-// compatibility path's render stage (FrontendConfig, Renderer; INV-R1): each request's
-// QueueingTime runs on one of the endpoint's render threads, in arrival order, and the request
-// reaches the engine when its render finishes. The front end is the host's, not the engine's.
-func NewEngineDriverWithFrontend(eng engine.Engine, cfg EngineDriverConfig, f FrontendConfig) (*EngineDriver, error) {
-	if err := f.Validate(); err != nil {
-		return nil, fmt.Errorf("NewEngineDriverWithFrontend: %w", err)
-	}
-	d := NewEngineDriver(eng, cfg)
-	m, err := NewEnergyMeter(cfg.Energy, eng)
-	if err != nil {
-		return nil, err
-	}
-	d.energy = m
-	if f.Enabled() {
-		r, err := NewRenderer(max(f.APIServerCount, 1), f.RendererNumWorkers)
-		if err != nil {
-			return nil, err
-		}
-		d.renderer = r
-	}
-	return d, nil
-}
-
 // Engine returns the engine the driver holds.
 func (d *EngineDriver) Engine() engine.Engine { return d.eng }
 
-// Renderer is the host's API-server render stage requests reach the engine through (INV-R1), nil
-// when the front end is inert.
-func (d *EngineDriver) Renderer() *Renderer { return d.renderer }
+// AdmissionStage is the queue requests wait in before the engine admits them (INV-R1), nil when
+// the engine states none.
+func (d *EngineDriver) AdmissionStage() *AdmissionStage { return d.stage }
 
 // DriverEvent is an event of an engine-driven instance.
 type DriverEvent interface {
@@ -287,6 +346,7 @@ func (d *EngineDriver) ProcessNextEvent() Event {
 	d.preEventClock = d.Clock
 	d.Clock = shim.Timestamp()
 	shim.ev.run(d)
+	d.drainPeer(d.Clock)
 	return entry.event
 }
 
@@ -416,15 +476,33 @@ type driverArrivalEvent struct {
 func (e *driverArrivalEvent) Timestamp() int64 { return e.at }
 func (e *driverArrivalEvent) Priority() int    { return PriorityArrival }
 func (e *driverArrivalEvent) run(d *EngineDriver) {
-	var render int64
-	if d.cfg.QueueingTime != nil {
-		render = d.cfg.QueueingTime(e.req)
-	}
-	at := e.at + render
-	if d.renderer != nil {
-		at = d.renderer.Admit(e.at, render)
+	service, delay := d.hostDemand(e.req)
+	at := e.at + service + delay
+	if d.stage != nil {
+		// Only the demand on a server queues; the delay is waited out after the server is free.
+		at = d.stage.Admit(e.at, service) + delay
 	}
 	d.schedule(&driverQueuedEvent{at: at, req: e.req})
+}
+
+// hostDemand is what a request asks of the admission queue, in ticks: the time it holds a server
+// and the time it only waits. The cost model answers (env.Environment.HostDemand, for the plan
+// the engine states); a driver with no Environment has the host's QueueingTime, all of it a
+// delay. Service plus delay is the whole admission time, truncated once, as it always was.
+func (d *EngineDriver) hostDemand(r *Request) (service, delay int64) {
+	if d.cfg.Environment == nil {
+		if d.cfg.QueueingTime != nil {
+			delay = d.cfg.QueueingTime(r)
+		}
+		return 0, delay
+	}
+	h, err := d.cfg.Environment.HostDemand(d.admissionPlan, int(r.InputLen()))
+	if err != nil {
+		panic(fmt.Sprintf("engine driver: the admission demand of %q: %v", r.ID, err))
+	}
+	total := h.Total().Microseconds()
+	service = min(h.Service.Microseconds(), total)
+	return service, total - service
 }
 
 // driverQueuedEvent hands a request to the engine.
@@ -461,12 +539,18 @@ func (e *driverQueuedEvent) run(d *EngineDriver) {
 	d.Metrics.TotalInputTokens += len(req.InputTokens)
 	d.Metrics.EngineAccepted++
 	req.State = StateQueued
-	d.reqs[req.ID] = &driverReq{req: req}
+	dr := &driverReq{req: req}
+	d.reqs[req.ID] = dr
 	if req.Deadline > 0 && req.Deadline <= d.Horizon {
-		d.schedule(&driverTimeoutEvent{at: req.Deadline, req: req})
+		dr.timeout = &driverTimeoutEvent{at: req.Deadline, req: req}
+		d.schedule(dr.timeout)
 	}
 	d.stepAfterArrivals(e.at)
 }
+
+// KVTransferParamsTag is the engine.Request tag that carries a request's kv_transfer_params
+// (the vLLM engine core/vllm TagKVTransferParams).
+const KVTransferParamsTag = "kv_transfer_params"
 
 // engineRequest is req as the engine is told it.
 func (d *EngineDriver) engineRequest(req *Request) engine.Request {
@@ -481,6 +565,13 @@ func (d *EngineDriver) engineRequest(req *Request) engine.Request {
 	if req.SLOClass != "" {
 		// The request's SLO class, an opaque fact for an engine whose priority policy reads it.
 		er.Tags = map[string]string{"slo_class": req.SLOClass}
+	}
+	if req.KVTransferParams != "" {
+		// The request's kv_transfer_params, as the P/D gateway sets them for a p2p handoff.
+		if er.Tags == nil {
+			er.Tags = map[string]string{}
+		}
+		er.Tags[KVTransferParamsTag] = req.KVTransferParams
 	}
 	return er
 }
@@ -497,7 +588,11 @@ func (d *EngineDriver) stepAfterArrivals(now int64) {
 		return
 	}
 	d.rearmWake(now)
-	if len(d.inFlight) > 0 || d.stepPending {
+	// The leader keeps its lockstep steps in groupInFlight, not inFlight, so a step in flight for
+	// the group is gated here too: without this a leader arrival would queue a redundant step that
+	// kickGroup's StepDue guard only drops. The next step is scheduled when the in-flight one ends
+	// (driverGroupStepEnd re-kicks the leader).
+	if len(d.inFlight) > 0 || len(d.groupInFlight) > 0 || d.stepPending {
 		return
 	}
 	d.stepPending = true
@@ -557,7 +652,7 @@ func (d *EngineDriver) outcome(b engine.Batch) engine.Outcome {
 		if r == nil || s.Drafts <= 0 {
 			continue
 		}
-		r.acceptCarry += d.cfg.Acceptance * float64(s.Drafts)
+		r.acceptCarry += float64(d.cfg.Acceptance * float64(s.Drafts))
 		n := min(int(r.acceptCarry), s.Drafts)
 		r.acceptCarry -= float64(n)
 		if n > 0 {
@@ -595,7 +690,7 @@ func (e *driverTimeoutEvent) Timestamp() int64 { return e.at }
 func (e *driverTimeoutEvent) Priority() int    { return PriorityTimeout }
 func (e *driverTimeoutEvent) run(d *EngineDriver) {
 	req := e.req
-	if req.State == StateTimedOut || e.dead(d) {
+	if req == nil || req.State == StateTimedOut || e.dead(d) {
 		return
 	}
 	if err := d.eng.Finish(req.ID, engine.FinishTimeout, e.at); err != nil {
@@ -605,7 +700,7 @@ func (e *driverTimeoutEvent) run(d *EngineDriver) {
 	req.State = StateTimedOut
 	d.Metrics.TimedOutRequests++
 	d.Metrics.RecordTimeout(req)
-	delete(d.reqs, req.ID)
+	d.dropReq(req.ID)
 	d.done(req, e.at)
 	d.kick(e.at)
 }
@@ -613,7 +708,20 @@ func (e *driverTimeoutEvent) run(d *EngineDriver) {
 // dead reports a timeout whose request already left the engine: completed, or failed by the
 // engine before it emitted anything (finish).
 func (e *driverTimeoutEvent) dead(d *EngineDriver) bool {
-	return e.req.State == StateCompleted || d.unserved[e.req.ID]
+	return e.req == nil || e.req.State == StateCompleted || d.unserved[e.req.ID]
+}
+
+// dropReq removes a request from the driver's books and lets go of its pending deadline event's
+// hold on it. The event stays in the queue until its time, which for a request that completed long
+// before can be hours of simulated time away (aiperf's default client timeout is 6 h); a held
+// *Request keeps its prompt alive for all of it, which grew a long agentic replay's memory without
+// bound (inference-sim#2201).
+func (d *EngineDriver) dropReq(id string) {
+	if r := d.reqs[id]; r != nil && r.timeout != nil {
+		r.timeout.req = nil
+		r.timeout = nil
+	}
+	delete(d.reqs, id)
 }
 
 // kick schedules as many batches as the engine admits at now, each starting when the GPU is
@@ -644,6 +752,7 @@ func (d *EngineDriver) kick(now int64) {
 			break
 		}
 		start, end := d.timeBatch(b, now)
+		d.Metrics.Busy.Record(d.eng, b, start, end)
 		// The worker submits a step's offload copies after its forward pass, and each copy's
 		// stream waits on the compute stream (startTierTransfer): they start when the step ends.
 		d.startTransfersAfter(b.TransfersStarted, now, end)
@@ -803,7 +912,7 @@ func (d *EngineDriver) pushStage(sb stagedBatch, preempted []string, pp int) {
 	}
 }
 
-// runnerStepper is an engine that counts its runner steps: blis-vllm core/vllm's RunnerSteps, the
+// runnerStepper is an engine that counts its runner steps: the vLLM engine core/vllm's RunnerSteps, the
 // execute_model calls it has made, one per schedule, including those that ran no tokens. It is
 // optional, outside blis-schemas' contract; without it the driver counts the batches it times.
 type runnerStepper interface{ RunnerSteps() int }
@@ -864,6 +973,9 @@ func (d *EngineDriver) admit(b engine.Batch, now, start int64) {
 				r.lastEnd = start
 			}
 			r.req.State = StateRunning
+			if d.OnRunState != nil {
+				d.OnRunState(r.req, true)
+			}
 			r.scheduledIdx = d.stepIdx
 			d.Metrics.RequestSchedulingDelays[s.ID] = now - r.req.ArrivalTime
 			if s.PrefixLookup && !r.lookedUp {
@@ -891,6 +1003,9 @@ func (d *EngineDriver) notePreempted(b engine.Batch) {
 		d.Metrics.PreemptionCount++
 		if r := d.reqs[id]; r != nil {
 			r.req.State = StateQueued
+			if d.OnRunState != nil {
+				d.OnRunState(r.req, false)
+			}
 			r.resumed = r.emitted > 0
 		}
 	}
@@ -922,14 +1037,20 @@ func (d *EngineDriver) apply(b engine.Batch, res engine.Result, end int64) {
 	if d.kvEventSink != nil && len(res.KVEvents) > 0 {
 		events := make([]KVEvent, len(res.KVEvents))
 		for i, e := range res.KVEvents {
-			events[i] = KVEvent{Removed: e.Removed, Hash: e.Hash, Parent: e.Parent, Tokens: tokenIDs(e.Tokens), Tier: e.Tier}
+			events[i] = KVEvent{Removed: e.Removed, Hash: e.Hash, Parent: e.Parent, Tokens: tokenIDs(e.Tokens), Tier: e.Tier,
+				Cleared: e.Cleared, LoRAID: e.LoRAID, LoRAName: e.LoRAName, ExtraKeys: e.ExtraKeys,
+				CacheSalt: e.CacheSalt, GroupIdx: e.GroupIdx, SpecKind: e.SpecKind, SlidingWindow: e.SlidingWindow}
 		}
 		d.kvEventSink(end, events)
 	}
 	tokenAt := end + d.cfg.OutputTokenProcessingTime
-	firsts := map[string]bool{}
-	for _, id := range res.FirstTokens {
-		firsts[id] = true
+	// The ids of the step's first tokens; most steps have none, and a nil map reads as empty.
+	var firsts map[string]bool
+	if len(res.FirstTokens) > 0 {
+		firsts = make(map[string]bool, len(res.FirstTokens))
+		for _, id := range res.FirstTokens {
+			firsts[id] = true
+		}
 	}
 	ids := make([]string, 0, len(res.Emitted))
 	for id := range res.Emitted {
@@ -941,7 +1062,10 @@ func (d *EngineDriver) apply(b engine.Batch, res engine.Result, end int64) {
 		if r == nil {
 			continue
 		}
-		n := res.Emitted[id]
+		emittedNow := res.Emitted[id]
+		n := emittedNow
+		grouped := d.cfg.StreamInterval > 1
+		firstStep := false
 		if n > 0 {
 			d.noteProgress()
 		}
@@ -958,16 +1082,16 @@ func (d *EngineDriver) apply(b engine.Batch, res engine.Result, end int64) {
 			}
 			r.lastEnd = end
 			n-- // the first token's latency is TTFT, not an ITL entry
+			firstStep = true
 		}
 		if n > 0 {
-			// A step emitting n tokens is one ITL entry, as the compatibility engine's
-			// executeBatchStep records it: the step's advance since the request's last emitting
-			// step plus n tokens of output processing (currStepAdvance + NumNewTokens x OTPT,
-			// blis-vllm compat/engine/engine.go:996). The first token's own OTPT is TTFT's.
+			// A step emitting n tokens is one ITL entry: the step's advance since the
+			// request's last emitting step plus n tokens of output processing (end - lastEnd +
+			// n x OutputTokenProcessingTime). The first token's own output processing is TTFT's.
 			gap := end - r.lastEnd + int64(n)*d.cfg.OutputTokenProcessingTime
 			if d.cfg.ResumeGapFromLastToken && r.resumed {
 				// A resumed prefill's sampled token: its gap runs from the last token emitted
-				// before the preemption (compat/engine/engine.go:969-976).
+				// before the preemption.
 				last := r.req.ArrivalTime + r.req.FirstTokenTime
 				for _, v := range r.req.ITL {
 					last += v
@@ -977,9 +1101,25 @@ func (d *EngineDriver) apply(b engine.Batch, res engine.Result, end int64) {
 			r.resumed = false
 			r.req.ITL = append(r.req.ITL, gap)
 			r.lastEnd = end
+			if !grouped && !firstStep {
+				// Without grouping each emitting step is one chunk of the step's tokens.
+				r.req.ClientITL = append(r.req.ClientITL, gap)
+				r.req.ClientChunk = append(r.req.ClientChunk, n)
+			}
 		}
-		r.emitted += res.Emitted[id]
-		if res.Emitted[id] > 0 {
+		if !grouped && firstStep {
+			// The first chunk is the step's tokens, the first output and whatever else it emitted.
+			r.req.ClientFirstTokens = emittedNow
+		}
+		if grouped {
+			stepGap := int64(0)
+			if n > 0 {
+				stepGap = r.req.ITL[len(r.req.ITL)-1]
+			}
+			d.deliver(r, emittedNow, end, firstStep, stepGap)
+		}
+		r.emitted += emittedNow
+		if emittedNow > 0 {
 			if rm, ok := d.Metrics.Requests[id]; ok {
 				rm.emittedTokens = r.emitted
 				d.Metrics.Requests[id] = rm
@@ -993,8 +1133,56 @@ func (d *EngineDriver) apply(b engine.Batch, res engine.Result, end int64) {
 		if r == nil {
 			continue
 		}
+		d.flushUndelivered(r, f, end)
 		d.finish(r, f, end)
 	}
+}
+
+// deliver is the client's view of a request's tokens under StreamInterval (vLLM's output
+// processor, output_processor.py:324-343@5df63a72): the first output is sent at once, then a
+// group each time StreamInterval tokens have accumulated since the last send, and the finish
+// sends what is left (flushUndelivered). Each send after the first is one entry of the request's
+// ClientITL, the gap since the previous send plus the group's output processing, with its
+// token count in ClientChunk. The engine's own per-step ITL entries are not touched: the engine
+// schedules and samples as without it. stepGap is the step's own ITL entry, the gap of a first
+// send that is not this request's first output (the decode half of a disaggregated request).
+func (d *EngineDriver) deliver(r *driverReq, emittedNow int, end int64, firstStep bool, stepGap int64) {
+	total := r.emitted + emittedNow
+	if firstStep {
+		r.sent, r.clientEnd = total, end
+		r.req.ClientFirstTokens = total
+		return
+	}
+	if emittedNow == 0 {
+		return
+	}
+	if r.sent == 0 {
+		// The first send of a request whose first output is another engine's.
+		r.req.ClientITL = append(r.req.ClientITL, stepGap)
+		r.req.ClientChunk = append(r.req.ClientChunk, total)
+		r.sent, r.clientEnd = total, end
+		return
+	}
+	if total-r.sent < d.cfg.StreamInterval {
+		return
+	}
+	m := total - r.sent
+	r.req.ClientITL = append(r.req.ClientITL, end-r.clientEnd+int64(m)*d.cfg.OutputTokenProcessingTime)
+	r.req.ClientChunk = append(r.req.ClientChunk, m)
+	r.sent, r.clientEnd = total, end
+}
+
+// flushUndelivered sends the client the tokens a finishing request still holds under
+// StreamInterval: those emitted and not yet delivered, including the finishing step's own
+// (output_processor.py:331-336@5df63a72).
+func (d *EngineDriver) flushUndelivered(r *driverReq, f engine.Finished, end int64) {
+	if d.cfg.StreamInterval <= 1 || f.Reason == engine.FinishError || r.sent >= r.emitted || !r.req.TTFTSet {
+		return
+	}
+	m := r.emitted - r.sent
+	r.req.ClientITL = append(r.req.ClientITL, end-r.clientEnd+int64(m)*d.cfg.OutputTokenProcessingTime)
+	r.req.ClientChunk = append(r.req.ClientChunk, m)
+	r.sent, r.clientEnd = r.emitted, end
 }
 
 // noteStep counts a step that ran requests toward the progress watchdog (SIM-7).
@@ -1045,7 +1233,7 @@ func (d *EngineDriver) finish(r *driverReq, f engine.Finished, end int64) {
 	d.Metrics.DroppedUnservable++
 	d.Metrics.RecordUnserved(req, false)
 	delete(d.Metrics.Requests, req.ID)
-	delete(d.reqs, req.ID)
+	d.dropReq(req.ID)
 	if d.unserved == nil {
 		d.unserved = map[string]bool{}
 	}
@@ -1098,7 +1286,7 @@ func (d *EngineDriver) complete(r *driverReq, f engine.Finished, end int64) {
 		Req: req, TTFT: req.FirstTokenTime, OutputTokens: f.OutputTokens, E2E: e2e, ITL: itl,
 		Steps: d.stepIdx - r.scheduledIdx, Clock: clock, Overhead: overhead,
 	})
-	delete(d.reqs, req.ID)
+	d.dropReq(req.ID)
 	d.done(req, end)
 }
 
@@ -1115,6 +1303,7 @@ func (d *EngineDriver) done(req *Request, at int64) {
 // gateway-evicted request does on the compatibility path (counted by the cluster). It reports
 // whether the instance held req.
 func (d *EngineDriver) Evict(req *Request, now int64) bool {
+	defer d.drainPeer(now)
 	r := d.reqs[req.ID]
 	if r == nil || req.State == StateCompleted || req.State == StateTimedOut {
 		return false
@@ -1124,7 +1313,7 @@ func (d *EngineDriver) Evict(req *Request, now int64) bool {
 	}
 	d.noteFreed(req.ID)
 	req.State = StateCompleted
-	delete(d.reqs, req.ID)
+	d.dropReq(req.ID)
 	d.kick(now)
 	return true
 }
@@ -1147,7 +1336,7 @@ func (d *EngineDriver) DrainWaiting(now int64) []*Request {
 			panic(fmt.Sprintf("engine driver: the engine drained %s, which the driver does not hold", id))
 		}
 		out = append(out, r.req)
-		delete(d.reqs, id)
+		d.dropReq(id)
 	}
 	d.rearmWake(now)
 	return out
@@ -1166,8 +1355,16 @@ func (d *EngineDriver) SetKVEventSink(sink func(at int64, events []KVEvent)) err
 	return nil
 }
 
+// KVEventsCarryIdentity reports whether the engine's stored-block events name the adapter and the
+// extra keys that keyed each block's hash (a KVEventsCarryIdentity method on the engine). An engine
+// that does not say publishes events a router cannot tell an adapter's blocks apart by.
+func (d *EngineDriver) KVEventsCarryIdentity() bool {
+	q, ok := d.eng.(interface{ KVEventsCarryIdentity() bool })
+	return ok && q.KVEventsCarryIdentity()
+}
+
 // KVEventsRefusal is why a router cannot index the engine's KV events, for an engine that says
-// (a KVEventsRefusal method, blis-vllm's v0.32.0 engine for a full-attention group at a block size
+// (a KVEventsRefusal method, the vLLM engine's v0.33.0 engine for a full-attention group at a block size
 // other than its hash block size); nil otherwise.
 func (d *EngineDriver) KVEventsRefusal() error {
 	if q, ok := d.eng.(interface{ KVEventsRefusal() error }); ok {
@@ -1255,6 +1452,17 @@ func (d *EngineDriver) BusyUntil() int64 { return max(d.gpuFreeAt, d.pipelineDra
 
 // EngineMetricsAt is what a scrape of the model server at t sees, from the engine's state.
 func (d *EngineDriver) EngineMetricsAt(t int64) EngineMetrics {
+	em := d.engineMetricsAt(t)
+	if !d.emSeen || !em.sameState(d.lastEM) {
+		d.emSeq++
+		d.emSeen = true
+		d.lastEM = em
+	}
+	em.Seq = d.emSeq
+	return em
+}
+
+func (d *EngineDriver) engineMetricsAt(t int64) EngineMetrics {
 	if d.cfg.ScrapeEngineMetrics {
 		// The engine's own published view (the compatibility engine's, at its last step end).
 		m := d.eng.Metrics(t)

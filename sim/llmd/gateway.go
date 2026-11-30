@@ -2,7 +2,7 @@
 // gateway.
 //
 // The router is the real llm-d-router code, from the inference-sim fork, reached only through the
-// router contract of blis-schemas (package embed) and the fork's constructor for it
+// router contract the fork owns (blisembed, package embed) and the fork's constructor for it
 // (pkg/embed.New). It is configured exactly as a deployment configures it: the EPP command-line
 // flags, the EndpointPickerConfig they name, and the InferencePool, InferenceObjective and
 // InferenceModelRewrite manifests. Nothing in this package decides where a request goes; it only
@@ -30,12 +30,13 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/inference-sim/blis-substrate/contracts/embed"
+	embed "github.com/llm-d/llm-d-router/blisembed"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 
@@ -57,6 +58,9 @@ type Options struct {
 	Manifests []byte
 	// Model is the served model name requests carry.
 	Model string
+	// Adapters are the LoRA adapter IDs the scenario declares. A model rewrite may target the
+	// scenario's model or one of these; any other target is refused (SIM-9).
+	Adapters []string
 	// PodLabels returns the labels of an instance's pod.
 	PodLabels func(id cluster.InstanceID, role cluster.PoolRole) map[string]string
 	// GatewayLatencyUs is the time from a request's arrival to the router's first look at it:
@@ -103,6 +107,10 @@ type Gateway struct {
 	// kvHeld counts, per instance, the published holdings (tiers) of each block hash, to release
 	// the canonicalizer's pins when the instance's cache is cleared.
 	kvHeld map[cluster.InstanceID]map[string]int
+	// echoed is, per session, the headers the router wrote on the session's earlier responses that the
+	// session plugins read back (the encoded_endpoint_header token): the client resends them on the
+	// session's next request (sessionHeaders).
+	echoed map[string]map[string]string
 	// kvChains maps, per instance, each block hash its engine publishes in the engine's own form to
 	// the prefix chain BLIS keys the block by (chainEvents).
 	kvChains map[cluster.InstanceID]map[string]*engineChain
@@ -241,6 +249,7 @@ func (g *Gateway) Start(host cluster.GatewayHost) (err error) {
 	g.canon = newPromptCanon(g.rt.seed, int(host.BlockSizeTokens()), capacity)
 	g.kvHeld = map[cluster.InstanceID]map[string]int{}
 	g.kvChains = map[cluster.InstanceID]map[string]*engineChain{}
+	g.echoed = map[string]map[string]string{}
 	g.kvLastDelivery = map[cluster.InstanceID]int64{}
 	for _, inst := range host.Instances() {
 		if err := g.checkPreciseLoRA(inst); err != nil {
@@ -279,6 +288,9 @@ func (g *Gateway) check(req embed.Requirements, pool embed.Pool) error {
 		return fmt.Errorf("the router configuration cannot be simulated faithfully: %w", err)
 	}
 	if err := checkTopologyLabels(req.Topology); err != nil {
+		return fmt.Errorf("the router configuration cannot be simulated faithfully: %w", err)
+	}
+	if err := checkRewriteTargets(g.opts.Manifests, g.opts.Model, g.opts.Adapters); err != nil {
 		return fmt.Errorf("the router configuration cannot be simulated faithfully: %w", err)
 	}
 	g.topologyRequested = req.Topology.Requested
@@ -581,7 +593,7 @@ func (g *Gateway) handleRequest(f *flight) {
 	// the request's context from it, and cancellation propagates synchronously only through stdlib
 	// cancel contexts, so a client deadline reaches the router at its simulated instant (INV-6).
 	f.ctx, f.cancel = context.WithCancel(g.ctx)
-	f.prompt = g.canon.canonical(f.req.InputTokens)
+	f.prompt = g.canon.canonicalUnder(identityRoot(f.req.Adapter, nil), f.req.InputTokens)
 	if g.observe != nil {
 		g.observe("request", f.req.ID)
 	}
@@ -604,6 +616,8 @@ func (g *Gateway) routeRequest(f *flight) embed.Request {
 		Stream:     f.stream,
 		Objective:  f.req.SLOClass,
 		FairnessID: f.req.TenantID,
+		SessionID:  f.req.SessionID,
+		Headers:    g.sessionHeaders(f.req.SessionID),
 	}
 	if f.req.SLOTargetUs > 0 {
 		r.TTFTSLO = time.Duration(f.req.SLOTargetUs) * time.Microsecond
@@ -824,6 +838,7 @@ func (g *Gateway) responseHeaders(f *flight) {
 		ct = "text/event-stream"
 	}
 	headers := f.fl.ResponseHeaders(map[string]string{":status": "200", "content-type": ct})
+	g.keepEchoed(f.req.SessionID, headers)
 	if g.responseHeaderObserved != nil {
 		g.responseHeaderObserved(f.req.ID, headers)
 	}
@@ -893,6 +908,33 @@ func (g *Gateway) applyModelRewrite(f *flight, d embed.Decision) {
 		return
 	}
 	f.req.Adapter = target
+}
+
+// checkRewriteTargets refuses, at start-up, a deployment whose InferenceModelRewrite sends
+// requests to a model that is neither the scenario's model nor a declared LoRA adapter (SIM-9).
+// BLIS runs one model graph: another full model cannot be priced as it, and an undeclared adapter
+// has no resident set, so serving either would price the request as the base model without
+// saying so. The router picks one target per request by weight, so a check at the first rewritten
+// request would refuse a run or not by the seed and the request count; every target the
+// manifests name is checked here instead.
+func checkRewriteTargets(docs []byte, model string, adapters []string) error {
+	targets, err := manifestRewriteTargets(docs)
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		if t.Model == model || slices.Contains(adapters, t.Model) {
+			continue
+		}
+		declared := "no adapters"
+		if len(adapters) > 0 {
+			declared = "adapters " + strings.Join(adapters, ", ")
+		}
+		return fmt.Errorf("InferenceModelRewrite %q rule %d sends requests to %q, which is neither the scenario's model %q nor a declared "+
+			"LoRA adapter (the scenario declares %s); BLIS serves one model graph and cannot price another model or an undeclared adapter",
+			t.Resource, t.Rule, t.Model, model, declared)
+	}
+	return nil
 }
 
 // --- request and response translation ---
@@ -1065,10 +1107,11 @@ func (g *Gateway) checkLatePod(inst *cluster.InstanceSimulator) error {
 // checkPreciseLoRA refuses a precise-prefix-cache-producer over an engine serving LoRA adapters, and a
 // router indexing KV events over an engine that says it cannot be indexed (KVEventsRefusal).
 func (g *Gateway) checkPreciseLoRA(inst *cluster.InstanceSimulator) error {
-	if len(g.req.PrefixIndexes) > 0 && inst.AdapterCapacity() > 0 {
+	if len(g.req.PrefixIndexes) > 0 && inst.AdapterCapacity() > 0 && !inst.KVEventsCarryIdentity() {
 		return errors.New("the router configuration cannot be simulated faithfully: precise-prefix-cache-producer " +
 			"keys blocks by LoRA adapter, but the compatibility engine this simulator runs keys its prefix cache " +
-			"without the adapter, so its KV events cannot name the adapter a block belongs to")
+			"without the adapter, so its KV events cannot name the adapter a block belongs to; only an engine " +
+			"that publishes the stored block's identity, as vLLM's does, can be indexed by adapter")
 	}
 	if g.router.WantsKVEvents() {
 		// An engine whose KV events the router cannot key (a full-attention group at another

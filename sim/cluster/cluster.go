@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
+
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/kernel"
 
 	"github.com/inference-sim/inference-sim/sim"
 	"github.com/inference-sim/inference-sim/sim/trace"
@@ -17,9 +21,12 @@ import (
 // ties are broken by lowest instance index for determinism.
 type ClusterSimulator struct {
 	// abortErr is the error the gateway aborted the run with (GatewayHost.Abort).
-	abortErr          error
-	config            DeploymentConfig
-	instances         []*InstanceSimulator
+	abortErr  error
+	config    DeploymentConfig
+	instances []*InstanceSimulator
+	// byID finds an instance by its ID without a scan (DEV-5). addInstance keeps it with instances;
+	// instanceByID rebuilds it when the slice was replaced under it.
+	byID              map[InstanceID]*InstanceSimulator
 	clock             int64
 	hasRun            bool
 	aggregatedMetrics *sim.Metrics
@@ -43,7 +50,16 @@ type ClusterSimulator struct {
 	routerSender      eventSender
 	kvConnectorSender eventSender
 	autoscalerSender  eventSender
-	instanceSenders   map[InstanceID]*eventSender
+	// clusterAutoscaler decides node counts from the pending-placement queue (cluster_autoscaler.go);
+	// nil for none.
+	clusterAutoscaler ClusterAutoscaler
+	// lastDemandAt is when each model last had a request arrive (scale to zero, #909).
+	lastDemandAt map[string]int64
+	// heldSince is when each request held for a cold start was first held, and coldStarted the
+	// models a request has started a replica for and that have none serving yet (scale from zero, #908).
+	heldSince       map[string]int64
+	coldStarted     map[string]bool
+	instanceSenders map[InstanceID]*eventSender
 	// testSender is the sender of events tests schedule by hand (senderTest).
 	testSender *eventSender
 	// permuteSchedule, set only by the permutation test, gives every queued event a random
@@ -94,7 +110,14 @@ type ClusterSimulator struct {
 	parentRequests            map[string]*ParentRequest // parent request ID → tracking record
 	pendingPrefillCompletions map[string]string         // prefill sub-req ID → parent ID
 	pendingDecodeCompletions  map[string]string         // decode sub-req ID → parent ID
-	pdEvictedAfterPrefill     int                       // INV-1: parents the gateway evicted in transfer or decode (counted gatewayEvicted)
+	finishedParents           []*ParentRequest          // parents ended in the current event; the loop drops their tokens next (releaseParentTokens)
+	// pendingPrefillByInstance and pendingDecodeByInstance index the two maps above by the instance
+	// that serves the sub-request (the parent's PrefillInstanceID, DecodeInstanceID), so the detectors
+	// that run after each instance's event visit that instance's pending sub-requests and not every
+	// pending sub-request of the cluster. Kept in step by the set and clear methods.
+	pendingPrefillByInstance map[string]map[string]string
+	pendingDecodeByInstance  map[string]map[string]string
+	pdEvictedAfterPrefill    int // INV-1: parents the gateway evicted in transfer or decode (counted gatewayEvicted)
 	// transfersInitiated counts every request that reaches
 	// KVTransferStartedEvent (issue #1343: both successful reservations
 	// that enter the transfer pipeline AND drop-at-start cases where the
@@ -117,12 +140,20 @@ type ClusterSimulator struct {
 	pdDecodeTimedOutCount  int // decode sub-requests that timed out (for INV-1 in-flight tracking)
 	droppedAtDecodeKV      int // requests dropped due to insufficient KV at decode
 	gatewayUnservable      int // requests refused before dispatch because they cannot be served
-	// pdLinks arbitrates the links concurrent handoffs share (PDTransferContention, #1922);
-	// nil when handoffs are priced as if alone. pdLinkFlows maps each handoff in it to its
+	// pdLinks arbitrates the links concurrent transfers share: the offload-tier copies of every
+	// engine always (#2108), and the handoffs when pdContention is set (PDTransferContention, #1922;
+	// otherwise they are priced as if alone). pdLinkFlows maps each handoff in it to its
 	// parent, and pdLinkWakeGen invalidates every wake but the latest scheduled.
 	pdLinks       *LinkArbiter
+	pdContention  bool
+	tierCopies    int // offload-tier copies admitted to pdLinks
 	pdLinkFlows   map[FlowID]*ParentRequest
 	pdLinkWakeGen int64
+	// tierLinkFlows maps each offload-tier copy in the arbiter to the instance whose engine started
+	// it: the copies share the arbiter's links with the handoffs and with each other (#2108).
+	tierLinkFlows map[FlowID]tierCopy
+	// peers carries the messages of Peered engines (peer_network.go); nil until one registers.
+	peers *peerNetwork
 	// prefillHolds maps each parent whose prefill KV a prefill instance still holds for the
 	// decode pull (DeploymentConfig.PDPrefillKVHold, INV-PD-7) to the blocks held;
 	// heldBlockRefs counts, per prefill instance, how many holds pin each block, and
@@ -146,6 +177,12 @@ type ClusterSimulator struct {
 	// request (which carries SessionID). Separate from the per-instance closure to
 	// avoid double-notifying tenantTracker (issue #884). Nil for non-session workloads.
 	sessionCallback func(*sim.Request, int64) []*sim.Request
+	// plannedRounds names the session rounds planned and never issued (SetPlannedRounds).
+	plannedRounds func() []sim.PlannedRound
+	// gate sends the later phases of a phased workload (SetGate).
+	gate RequestGate
+	// horizonReached is set when the horizon ends the requests still held.
+	horizonReached bool
 
 	// Data-parallel lockstep replicas (#1909). replicaOf maps each rank's instance ID to
 	// its replica; both nil when every instance is an independent engine.
@@ -257,26 +294,25 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 		}
 	}
 
-	// A KV handoff is priced by the latency backend (DeploymentConfig.PDTransferTime); the
-	// simulator owns only when it happens and has no transfer formula of its own. Refuse a
-	// PD-enabled deployment without a pricer here, so KVTransferStartedEvent never meets one
-	// at runtime (R1). Covers pure-shared clusters too (issue #1276): a shared-role pod can
-	// perform prefill and therefore source a KV transfer.
+	// A KV handoff is priced by the decode driver's Environment from the move its engine states
+	// (engine.Transfer.Move); the simulator owns only when it happens and has no transfer
+	// formula of its own. But the decode engine learns where it pulls from only through its
+	// request (engine.Request.Peer), so refuse a PD-enabled deployment that cannot say where a
+	// prefill instance sits here, so KVTransferStartedEvent never meets that at runtime (R1).
+	// Covers pure-shared clusters too (issue #1276): a shared-role pod can perform prefill and
+	// therefore source a KV transfer.
 	if config.PrefillInstances > 0 || config.SharedInstances > 0 {
-		if config.PDTransferTime == nil {
-			panic("ClusterSimulator: PD disaggregation requires DeploymentConfig.PDTransferTime: " +
-				"the latency backend prices the KV handoff, and the simulator has no formula of its own")
+		if config.InstanceEndpoint == nil {
+			panic("ClusterSimulator: PD disaggregation requires DeploymentConfig.InstanceEndpoint: " +
+				"a decode engine pulls from the prefill instance's node and rack, which only the " +
+				"deployment knows, and the simulator has no placement of its own")
 		}
 	}
-	// With contention on, concurrent handoffs share the links they cross (INV-P2-2, #1922), so
-	// each needs the demand behind its price; the simulator has no link model of its own.
+	// With contention on, concurrent handoffs share the links their demands cross (INV-P2-2,
+	// #1922); the links and their rates are the Environment's, and the simulator has none of its own.
 	if config.PDTransferContention {
 		if config.PrefillInstances == 0 && config.SharedInstances == 0 {
 			panic("ClusterSimulator: PDTransferContention is set but the deployment is not disaggregated")
-		}
-		if config.PDTransferDemand == nil {
-			panic("ClusterSimulator: PDTransferContention requires DeploymentConfig.PDTransferDemand: " +
-				"the latency backend states each handoff's links and rates, and the simulator has none of its own")
 		}
 	}
 
@@ -327,10 +363,11 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 		cs.parentRequests = make(map[string]*ParentRequest)
 		cs.pendingPrefillCompletions = make(map[string]string)
 		cs.pendingDecodeCompletions = make(map[string]string)
+		cs.pendingPrefillByInstance = make(map[string]map[string]string)
+		cs.pendingDecodeByInstance = make(map[string]map[string]string)
 		cs.prefillHolds = make(map[string][]int64)
 		if config.PDTransferContention {
-			cs.pdLinks = NewLinkArbiter()
-			cs.pdLinkFlows = make(map[FlowID]*ParentRequest)
+			cs.pdContention = true
 		}
 		cs.heldBlockRefs = make(map[string]map[int64]int)
 		cs.heldKVPeakTokens = make(map[string]int64)
@@ -348,25 +385,6 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 	// Phase 1A: initialize PlacementManager when node pools are configured.
 	// Must happen BEFORE the unified construction loop so cs.placement is set.
 	if len(config.NodePools) > 0 {
-		// #1529: placement uses the GLOBAL config.TP to decide single-node vs
-		// whole-node spanning and to bill nodes-spanned × cost. A per-role TP
-		// (a P/D pool's own, from its scenario pool's parallelism) would make the simulated TP diverge
-		// from the placed/billed TP — wrong span decision, wrong cost, wrong KV
-		// capacity. Per-role placement does not exist yet, so reject the combination
-		// loudly rather than produce silently-wrong numbers (mirrors the INV-13
-		// Fatalf-on-unsupported-combination policy). Lifting this guard (a per-role
-		// placement path) is tracked by #1543.
-		for _, ov := range []struct {
-			name string
-			cfg  *sim.InstanceConfig
-		}{{"prefill", config.Roles.Prefill}, {"decode", config.Roles.Decode}} {
-			if ov.cfg != nil && ov.cfg.TP != config.TP {
-				panic(fmt.Sprintf("ClusterSimulator: per-role tensor parallelism (%s pool TP=%d) is not supported with "+
-					"node_pools (global TP=%d): placement, node-span, and cost use the global TP, so a differing per-role "+
-					"TP would be simulated at one degree but placed/billed at another. Use a uniform TP across pools, or drop node_pools.",
-					ov.name, ov.cfg.TP, config.TP))
-			}
-		}
 		provisionRng := sim.NewStream(config.Seed, streamNodeProvisioning)
 		loadingRng := sim.NewStream(config.Seed, streamInstanceLoading)
 		cs.placement = NewPlacementManager(config.NodePools, provisionRng, loadingRng, 0)
@@ -375,10 +393,8 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 	// Unified construction+placement loop: construct each InstanceSimulator AFTER placement
 	// so the pool's GPU type (authoritative) is used instead of the CLI flag (SC-004).
 	// TP=0 in ModelHardwareConfig means "not configured" — treat as 1 GPU per instance.
-	tpDegree := config.TP
-	if tpDegree < 1 {
-		tpDegree = 1 // default to TP=1 when not explicitly set (R3: defensive correction with comment)
-	}
+	// Each instance is placed, billed and sized at its own role's TP (#1543): a P/D pool's
+	// tensor-parallel degree may differ from the global one.
 	// Deferral accounting (#1529): count instances that fail startup placement so we
 	// warn once after the loop instead of once per instance. NodeReadyEvent (the only
 	// path that retries pending instances) has no production caller in blis run, so a
@@ -392,12 +408,14 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 			role = prePoolMembership[string(id)]
 		}
 		simCfg := config.resolveConfigForRole(role)
+		tpDegree := max(simCfg.TP, 1) // R3: TP unset (0) means one GPU per instance
+		gpus := simCfg.GPUFootprint() // the whole parallel group the instance's engine runs (#2260)
 
 		if cs.placement != nil {
 			// NodePools path: placement determines GPU type (authoritative).
 			// Pass "" as gpuType so PlacementManager selects any available pool
 			// (the pool's gpu_type is the authoritative source, not the CLI --gpu flag).
-			nodeID, gpuIDs, matchedGPUType, err := cs.placement.PlaceInstance(id, config.Model, "", tpDegree)
+			nodeID, gpuIDs, matchedGPUType, err := cs.placement.PlaceInstance(id, config.Model, "", gpus)
 			if err != nil {
 				// No capacity — defer construction until NodeReadyEvent.
 				// Pass "" as gpuType (any pool) to match AddPending's placement semantics.
@@ -410,19 +428,11 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 				if unplacedFirstErr == nil {
 					unplacedFirstErr = err
 				}
-				cs.placement.AddPending(id, config.Model, "", tpDegree, simCfg)
+				cs.placement.AddPendingAt(id, config.Model, "", tpDegree, gpus, simCfg, 0)
 				continue
 			}
 			// Placement succeeded: use pool's GPU type (SC-004: pool-authoritative, not CLI flag).
 			simCfg.GPU = matchedGPUType
-			// Phase 1C: look up CostPerHour for this matched GPU type (issue #692).
-			var poolCostPerHour float64
-			for i := range config.NodePools {
-				if config.NodePools[i].GPUType == matchedGPUType {
-					poolCostPerHour = config.NodePools[i].CostPerHour
-					break
-				}
-			}
 			// Record how many nodes this instance spans, for the trace header (#1530).
 			cs.recordNodeSpan(gpuIDs)
 			inst, err := cs.buildInstance(idx, id, simCfg)
@@ -438,7 +448,7 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 			inst.TPDegree = tpDegree
 			// #1529: cost = distinct-nodes-spanned × pool cost_per_hour. Single-node
 			// instances are 1× (unchanged); a multi-node TP instance is billed per node.
-			inst.CostPerHour = cs.placement.InstanceCostPerHour(gpuIDs, poolCostPerHour)
+			inst.CostPerHour = cs.placement.PlacedInstanceCostPerHour(gpuIDs)
 			inst.warmUpRemaining = config.InstanceLifecycle.WarmUpRequestCount
 			if config.InstanceLifecycle.WarmStartInitialInstances {
 				// Pre-deployed cluster: startup instances skip loading delay and start Active.
@@ -452,7 +462,7 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 				inst.TransitionTo(sim.InstanceStateLoading)
 				cs.scheduleInstanceLoadedEvent(inst)
 			}
-			cs.instances = append(cs.instances, inst)
+			cs.addInstance(inst)
 			instanceMap[id] = inst
 			cs.inFlightRequests[string(id)] = 0
 		} else {
@@ -472,7 +482,7 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 			} else {
 				inst.TransitionTo(sim.InstanceStateActive)
 			}
-			cs.instances = append(cs.instances, inst)
+			cs.addInstance(inst)
 			instanceMap[id] = inst
 			cs.inFlightRequests[string(id)] = 0
 		}
@@ -521,18 +531,37 @@ func BuildClusterSimulator(config DeploymentConfig, requestSource RequestSource,
 		// effectiveAnalyzerConfig fills zero fields with WVA reference defaults so callers only need interval_us.
 		// Tests that need custom components (stubs, nopActuator) replace cs.autoscaler after construction (same-package access).
 		analyzerCfg := effectiveAnalyzerConfig(config.AutoscalerAnalyzerConfig)
+		var analyzer Analyzer = NewV2SaturationAnalyzer(analyzerCfg)
+		if err := config.AutoscalerAnalyzer.Validate(); err != nil {
+			cs.startupErr = err
+		} else if config.AutoscalerAnalyzer.Kind == AnalyzerKindThreshold {
+			analyzer = NewThresholdAnalyzer(config.AutoscalerAnalyzer, analyzerCfg.MinReplicas)
+		}
+		var collector Collector = &DefaultCollector{}
+		if config.CollectorWindowSize < 0 {
+			cs.startupErr = fmt.Errorf("autoscaler collector_window_size must be >= 0, got %d", config.CollectorWindowSize)
+		} else if config.CollectorWindowSize > 0 {
+			collector = NewWindowedCollector(collector, config.CollectorWindowSize, cs.instanceTotals)
+		}
 		cs.autoscaler = newAutoscalerPipeline(
-			&DefaultCollector{},
-			NewV2SaturationAnalyzer(analyzerCfg),
+			collector,
+			analyzer,
 			&UnlimitedEngine{},
 			NewDirectActuator(cs),
 			sim.NewStream(config.Seed, streamAutoscaler),
 		)
 	}
 
+	if err := config.ClusterAutoscaler.Validate(); err != nil && cs.startupErr == nil {
+		cs.startupErr = err
+	}
+	cs.clusterAutoscaler = newClusterAutoscaler(config.ClusterAutoscaler)
+
 	// Store raw callback for PD session follow-up (issue #884).
 	cs.sessionCallback = onRequestDone
 
+	cs.pdLinks = NewLinkArbiter()
+	cs.pdLinkFlows = make(map[FlowID]*ParentRequest)
 	for _, inst := range cs.instances {
 		cs.wireInstance(inst)
 	}
@@ -557,6 +586,10 @@ func (cs *ClusterSimulator) buildInstance(index int, id InstanceID, cfg sim.Inst
 
 // wireInstance connects an instance's request lifecycle to the gateway and to session
 // follow-ups. Follow-ups route through the cluster pipeline, never injected locally (BC-9).
+//
+// NOTE: When ClusterSubsystem hooks are introduced (see discussion #1033 PR D), the
+// OnRequestDone wiring here is the one site to replace with the subsystem dispatch; the startup
+// loop and addLiveInstance both call it, so it cannot be dispatched twice.
 func (cs *ClusterSimulator) wireInstance(inst *InstanceSimulator) {
 	onFirstToken := func(req *sim.Request, at int64) {
 		if parent := cs.parentOf(req); parent != nil {
@@ -591,16 +624,29 @@ func (cs *ClusterSimulator) wireInstance(inst *InstanceSimulator) {
 		if cs.sessionCallback == nil {
 			return nil
 		}
-		// The next round follows the response the client has received in full: a completed
-		// request's last chunk reaches it after the post-decode overhead, the same instant the
-		// P/D path releases from (parent.CompletionTime), so think time counts from there (#1913).
-		for _, next := range cs.sessionCallback(req, doneTime(inst, req, tick)) {
+		// The next round follows the response the client has received in full: its last content
+		// chunk, the instant the Result's row states (arrival plus E2E), so think time counts
+		// from there and not from the completion overhead that follows the chunk (#1913, #2130).
+		for _, next := range cs.sessionCallback(req, clientDoneTime(inst, req, tick)) {
 			cs.pushArrival(next, next.ArrivalTime, &cs.workloadSender)
 		}
 		return nil // don't inject locally — route through cluster pipeline
 	}
 	inst.SetCallbacks(onFirstToken, onRequestDone)
-	inst.setPullStarted(cs.startPull)
+	inst.SetRunStateHook(cs.noteRunState)
+	inst.setPullPriced(cs.startPull)
+	inst.setTierPriced(func(id engine.TransferID, demand kernel.TransferDemand, at int64) {
+		cs.startTierCopy(inst, id, demand, at)
+	})
+	// A WRITE to a peer is a transfer like a tier copy: it shares the links it crosses.
+	inst.setPeerWritePriced(func(id engine.TransferID, request string, demand kernel.TransferDemand, at int64) {
+		alone := AloneTicks(FlowOf(demand))
+		cs.admitTierFlow(demand, at, func(land int64) {
+			cs.recordP2PWrite(request, at, land, alone)
+			inst.drv.PeerWriteLanded(id, land)
+		})
+	})
+	cs.registerPeer(inst)
 	inst.onTransition = func(inst *InstanceSimulator) {
 		if cs.gateway != nil {
 			cs.gateway.OnInstanceChange(inst)
@@ -614,6 +660,17 @@ func doneTime(inst *InstanceSimulator, req *sim.Request, tick int64) int64 {
 	if req.State == sim.StateCompleted {
 		if t, ok := inst.Metrics().RequestCompletionTimes[req.ID]; ok {
 			return max(tick, int64(t))
+		}
+	}
+	return tick
+}
+
+// clientDoneTime is when the client has a request's whole response: for a completed request the
+// last content chunk, before the completion overhead; for any other the instant it ended.
+func clientDoneTime(inst *InstanceSimulator, req *sim.Request, tick int64) int64 {
+	if req.State == sim.StateCompleted {
+		if t, ok := inst.Metrics().ClientCompletionTime(req.ID); ok {
+			return max(tick, t)
 		}
 	}
 	return tick
@@ -675,7 +732,7 @@ func (cs *ClusterSimulator) fireArrivalHook(req *sim.Request, timeUs int64) {
 		// INV-15, not INV-3 or INV-6 (the IDs this guard cited before #1772):
 		// this is a precondition on the arrival stream the cluster is GIVEN, so
 		// the repair is in the arrival source, not in the clock or in output
-		// ordering. See docs/contributing/standards/invariants.md#inv-15.
+		// ordering. See .github/agent-prompts/standards/invariants.md#inv-15.
 		panic(fmt.Sprintf("ClusterSimulator: arrival hook received out-of-order request %q (timeUs=%d < last=%d) — INV-15 violation: arrivals must be non-decreasing in ArrivalTime",
 			req.ID, timeUs, cs.lastArrivalHookTime))
 	}
@@ -772,6 +829,7 @@ func (c *ClusterSimulator) Run() error {
 	var lastProgress int64
 	stoppedAtHorizon := false
 	for {
+		c.releaseParentTokens()
 		// Find earliest cluster event time
 		clusterTime := int64(math.MaxInt64)
 		if len(c.clusterEvents) > 0 {
@@ -960,8 +1018,11 @@ func (c *ClusterSimulator) Run() error {
 	// drained without reaching its horizon leaves no request without a fate.
 	if stoppedAtHorizon {
 		c.endAtHorizon()
+		c.endUnissuedRounds(c.config.Horizon)
 	} else if err := c.stalled(); err != nil {
 		return err
+	} else {
+		c.endUnissuedRounds(c.clock)
 	}
 	if err := c.checkFates(); err != nil {
 		return err
@@ -987,7 +1048,7 @@ func (c *ClusterSimulator) Run() error {
 		// `total` spans the full canonical ledger: every arrival is either admission-
 		// rejected or injected, and every injected request ends in one of INV-1's ten
 		// non-completion terminal buckets (the ten-term form minus `completed`; see
-		// sim/cluster/metrics.go and docs/contributing/standards/invariants.md). Keep this
+		// sim/cluster/metrics.go and .github/agent-prompts/standards/invariants.md). Keep this
 		// in sync with that ledger — a missing term silently makes the absolute claim
 		// over-fire (#2064 review). gatewayTimedOut is already folded into TimedOutRequests
 		// above; GatewayQueueDepth counts requests still held at the horizon.
@@ -1292,9 +1353,8 @@ func (c *ClusterSimulator) preemptionsTotal() int64 {
 // (autoscaler direct placement). NOT used by the NewClusterSimulator startup path,
 // which builds its instances in one pass.
 //
-// simCfg must already have GPU set (pool-authoritative, SC-004).
-// Returns true on success. On false, GPU allocations have been released — callers
-// must not touch the instance and should skip/continue.
+// simCfg must already have GPU set (pool-authoritative, SC-004). It cannot fail: a build
+// refusal here is an invariant break and panics.
 //
 // Maintenance note: if you add a new field to instance initialisation here, also
 // check NewClusterSimulator's construction loop (which does NOT call this method).
@@ -1306,7 +1366,7 @@ func (cs *ClusterSimulator) addLiveInstance(
 	gpuIDs []string,
 	tpDegree int,
 	costPerHour float64,
-) bool {
+) {
 	// A live instance's engine is built as a startup one's is, at the next index past every
 	// instance the cluster has built.
 	cs.liveBuilt++
@@ -1329,13 +1389,11 @@ func (cs *ClusterSimulator) addLiveInstance(
 	inst.TransitionTo(sim.InstanceStateLoading)
 
 	cs.scheduleInstanceLoadedEvent(inst)
-	cs.instances = append(cs.instances, inst)
+	cs.addInstance(inst)
 	cs.inFlightRequests[string(id)] = 0
 	if cs.gateway != nil {
 		cs.gateway.OnInstanceChange(inst)
 	}
-
-	return true
 }
 
 // poolsConfigured returns true if PD disaggregation pool topology is active.
@@ -1363,8 +1421,11 @@ func (c *ClusterSimulator) PoolMembership() map[string]PoolRole {
 
 // ParentRequests returns a sorted slice of defensive copies of parent request tracking records.
 // Each ParentRequest struct is copied by value so callers cannot mutate lifecycle timestamps (R8).
-// Note: OriginalRequest and DecodeSubReq are shared *sim.Request pointers — callers must not mutate via them.
-// Panics if called before Run() completes. Returns an empty (non-nil) slice when disaggregation is disabled,
+// Note: OriginalRequest and DecodeSubReq are *sim.Request pointers — callers must not mutate via them.
+// After Run, an ended parent's OriginalRequest is a copy of the client's request, and it and the
+// sub-requests hold no InputTokens (releaseParentTokens); mid-run, a parent ended in the current event
+// still points at the client's request.
+// Panics if called before Run() starts; it is meant for after Run returns. Returns an empty (non-nil) slice when disaggregation is disabled,
 // allowing callers to range over the result without a nil check.
 func (c *ClusterSimulator) ParentRequests() []*ParentRequest {
 	if !c.hasRun {
@@ -1387,9 +1448,9 @@ func (c *ClusterSimulator) detectPrefillCompletions(inst *InstanceSimulator) {
 	instID := string(inst.ID())
 	// Phase 1: collect completed sub-request IDs (sorted for determinism)
 	var completedIDs []string
-	for subReqID, parentID := range c.pendingPrefillCompletions {
+	for subReqID, parentID := range c.pendingPrefillByInstance[instID] {
 		parent := c.parentRequests[parentID]
-		if parent == nil || string(parent.PrefillInstanceID) != instID {
+		if parent == nil {
 			continue
 		}
 		if _, completed := inst.Metrics().RequestCompletionTimes[subReqID]; completed {
@@ -1406,7 +1467,8 @@ func (c *ClusterSimulator) detectPrefillCompletions(inst *InstanceSimulator) {
 		// cluster clock, which reads that step's START when this detector runs right after
 		// the step event (#1903): the handoff cannot begin before the KV it moves exists.
 		parent.PrefillCompleteTime = parent.PrefillSubReq.DepartureTime
-		delete(c.pendingPrefillCompletions, subReqID)
+		c.clearPendingPrefill(subReqID)
+		c.advanceRequest(parent.OriginalRequest, sim.LifecycleWaitingDecodeKV)
 		c.pdPrefillCompletedCount++
 		c.pdPrefillOutputTokens += parent.PrefillSubReq.GeneratedTokens
 		c.startPrefillHold(parent)
@@ -1425,9 +1487,9 @@ func (c *ClusterSimulator) detectDecodeCompletions(inst *InstanceSimulator) {
 	// Phase 1: collect completed and timed-out sub-request IDs (sorted for determinism)
 	var completedIDs []string
 	var timedOutIDs []string
-	for subReqID, parentID := range c.pendingDecodeCompletions {
+	for subReqID, parentID := range c.pendingDecodeByInstance[instID] {
 		parent := c.parentRequests[parentID]
-		if parent == nil || string(parent.DecodeInstanceID) != instID {
+		if parent == nil {
 			continue
 		}
 		if _, completed := inst.Metrics().RequestCompletionTimes[subReqID]; completed {
@@ -1457,7 +1519,7 @@ func (c *ClusterSimulator) detectDecodeCompletions(inst *InstanceSimulator) {
 		if e2e, ok := pdReportedE2E(inst.Metrics(), subReqID, parent); ok {
 			parent.CompletionTime = max(parent.CompletionTime, parent.ArrivalTime+int64(e2e))
 		}
-		delete(c.pendingDecodeCompletions, subReqID)
+		c.clearPendingDecode(subReqID)
 		c.pdDecodeCompletedCount++
 		c.endRequest(parent.OriginalRequest, sim.FateCompleted, "", parent.CompletionTime)
 		c.parentDone(parent, parent.CompletionTime, DoneCompleted)
@@ -1471,13 +1533,16 @@ func (c *ClusterSimulator) detectDecodeCompletions(inst *InstanceSimulator) {
 			// (contract at ParentRequests: callers must not mutate via OriginalRequest).
 			origCopy := *parent.OriginalRequest
 			origCopy.State = sim.StateCompleted
-			// Use the decode sub-request's actual ProgressIndex for accurate context
-			// accumulation (session.go:163). For length-capped decode sub-requests
-			// (BC-5 force-completion), MaxOutputLen overstates the actual output;
-			// DecodeSubReq.ProgressIndex reflects the true final position.
+			// The session manager grows the context by the tokens the round emitted, which
+			// parentDone has copied from the decode sub-request onto the original request
+			// (GeneratedTokens), so a length-capped round contributes what it emitted and not
+			// its sampled length. The decode sub-request's final ProgressIndex is still handed to
+			// the callback, as the colocated path hands its own, for a callback that reads it;
+			// the session manager does not.
 			// (blis replay passes onRequestDone=nil, so this code never runs in replay mode.)
 			origCopy.ProgressIndex = parent.DecodeSubReq.ProgressIndex
-			nextReqs := c.sessionCallback(&origCopy, parent.CompletionTime)
+			// The client has the response at its last content chunk, before the overhead.
+			nextReqs := c.sessionCallback(&origCopy, parent.CompletionTime-inst.PostDecodeFixedOverhead())
 			for _, next := range nextReqs {
 				c.pushArrival(next, next.ArrivalTime, &c.workloadSender)
 			}
@@ -1503,7 +1568,7 @@ func (c *ClusterSimulator) detectDecodeCompletions(inst *InstanceSimulator) {
 		// statement is correctly scoped and must NOT be narrowed on the strength
 		// of this line.
 		parent.CompletionTime = c.clock
-		delete(c.pendingDecodeCompletions, subReqID)
+		c.clearPendingDecode(subReqID)
 		c.pdDecodeTimedOutCount++
 		c.endRequest(parent.OriginalRequest, sim.FateTimedOut, "", c.clock)
 		c.parentDone(parent, c.clock, DoneTimedOut)
@@ -1655,7 +1720,7 @@ func (c *ClusterSimulator) gpuInventory() GPUInventory {
 		switch inst.State {
 		case sim.InstanceStateLoading, sim.InstanceStateWarmingUp, sim.InstanceStateActive, sim.InstanceStateDraining:
 			if inst.GPU() != "" {
-				usedByGPUType[inst.GPU()] += inst.TPDegree
+				usedByGPUType[inst.GPU()] += inst.gpusHeld()
 				if inst.TPDegree > 0 {
 					seenVariants[VariantSpec{GPUType: inst.GPU(), TPDegree: inst.TPDegree}] = struct{}{}
 				}
@@ -1792,6 +1857,29 @@ func mergeInt64Map(dst, src map[string]int64, mapName string) {
 
 func (c *ClusterSimulator) aggregateMetrics() *sim.Metrics {
 	merged := sim.NewMetrics()
+	// The per-step series are appended instance after instance; sized once to their total, the
+	// merged slices hold exactly what they carry, where growth by append leaves up to a doubling of
+	// slack behind. Grow leaves a series nil when it has nothing to hold, as the appends did. The
+	// per-token series (inter-token, client gaps, chunk gaps) are not copied at all: the merged
+	// series joins the instances' segment lists, which are the requests' own slices (sim.IntSeries).
+	var nWait, nRun, nCounters, nOwners, nITLSegs, nGapSegs, nChunkSegs int
+	for _, inst := range c.instances {
+		m := inst.Metrics()
+		nWait += len(m.NumWaitQRequests)
+		nRun += len(m.NumRunningBatchRequests)
+		nITLSegs += m.AllITLs.Segments()
+		nCounters += len(m.RequestStepCounters)
+		nOwners += len(m.StepOwners)
+		nGapSegs += m.ClientGaps.Segments()
+		nChunkSegs += m.ClientChunkGaps.Segments()
+	}
+	merged.NumWaitQRequests = slices.Grow(merged.NumWaitQRequests, nWait)
+	merged.NumRunningBatchRequests = slices.Grow(merged.NumRunningBatchRequests, nRun)
+	merged.AllITLs.Grow(nITLSegs)
+	merged.RequestStepCounters = slices.Grow(merged.RequestStepCounters, nCounters)
+	merged.StepOwners = slices.Grow(merged.StepOwners, nOwners)
+	merged.ClientGaps.Grow(nGapSegs)
+	merged.ClientChunkGaps.Grow(nChunkSegs)
 	for _, inst := range c.instances {
 		m := inst.Metrics()
 		merged.CompletedRequests += m.CompletedRequests
@@ -1823,7 +1911,7 @@ func (c *ClusterSimulator) aggregateMetrics() *sim.Metrics {
 			}
 			merged.Requests[k] = v
 		}
-		merged.AllITLs = append(merged.AllITLs, m.AllITLs...)
+		merged.AllITLs.AddAll(m.AllITLs)
 		merged.RequestStepCounters = append(merged.RequestStepCounters, m.RequestStepCounters...)
 
 		// Per-adapter resident-set counts are keyed by adapter id, which — unlike the
@@ -1850,11 +1938,13 @@ func (c *ClusterSimulator) aggregateMetrics() *sim.Metrics {
 		merged.KVThrashEvents += m.KVThrashEvents
 		merged.KVThrashOpportunities += m.KVThrashOpportunities
 		merged.StepOwners = append(merged.StepOwners, m.StepOwners...)
+		merged.ClientGaps.AddAll(m.ClientGaps)
+		merged.ClientChunkGaps.AddAll(m.ClientChunkGaps)
 		merged.MeasuredContextOverflows += m.MeasuredContextOverflows
 		merged.MeasuredFailures += m.MeasuredFailures
 		merged.StillQueued += m.StillQueued
 		merged.StillRunning += m.StillRunning
-		if kv := inst.TotalKvCapacityTokens(); kv > 0 &&
+		if kv := inst.ReportedKVCapacityTokens(); kv > 0 &&
 			(merged.KVCapacityTokensPerReplica == 0 || kv < merged.KVCapacityTokensPerReplica) {
 			merged.KVCapacityTokensPerReplica = kv
 		}
@@ -1900,15 +1990,12 @@ func (c *ClusterSimulator) aggregateMetrics() *sim.Metrics {
 
 // projectPDMetrics replaces sub-request entries in per-request metric maps
 // with parent-level entries. For each ParentRequest:
-//   - Served parents (terminal AND the decode sub-request emitted ≥1 token):
+//   - Parents whose decode sub-request emitted tokens:
 //     sub-request entries are replaced with parent-keyed entries using
-//     true user-facing values (e.g., E2E = decodeSchedulingDelay + decodeOwnE2E).
-//   - Incomplete parents, and terminal-but-no-token parents (decode-side drops
-//     with nil DecodeSubReq, or decode-timeout-while-queued with empty ITL): the
-//     sub-request entries are removed and NO parent entry is created. These
-//     requests produced no output; they are accounted for by the drop/timeout
-//     counters only (DroppedUnservable / TimedOutRequests), never by the latency
-//     distributions (issue #1511, INV-PD-6).
+//     user-facing values. An unfinished parent retains its partial output and
+//     first-token time. Its end-to-end latency is only recorded on completion.
+//   - Parents whose decode sub-request emitted no tokens have no projected
+//     output or latency entry (issue #1511, INV-PD-6).
 //
 // This is a no-op when disaggregation is not active (parentRequests is empty).
 func (c *ClusterSimulator) projectPDMetrics() {
@@ -1921,31 +2008,23 @@ func (c *ClusterSimulator) projectPDMetrics() {
 		pfx := parent.PrefillSubReqID // "req_N_prefill"
 		dec := parent.DecodeSubReqID  // "req_N_decode"
 		pid := parent.ID              // "req_N"
-		completed := parent.CompletionTime > 0 && parent.DecodeInstanceID != ""
-
-		// servedFirstToken: the decode sub-request has ≥1 un-discarded ITL entry at
-		// finalization — i.e. a client-visible first-token measurement survived to the end.
-		// It is false for the no-token TERMINAL outcomes (issue #1511):
-		//   - decode-side drop at transfer start / transfer complete — DecodeSubReq is
-		//     nil (nilled by dropAtStart / the late-drop path before the decode sub-request
-		//     runs);
-		//   - decode-timeout-while-queued — DecodeSubReq != nil but ITL is empty because it
-		//     never ran a decode step; and
-		//   - (a decode sub-request preempted after emitting tokens keeps them and its ITL,
-		//     as vLLM keeps a preempted request's output, so it stays served.)
-		// Each reaches a terminal CompletionTime with a DecodeInstanceID assigned (so
-		// `completed` is true) yet has no surviving first token. Such a parent belongs to the
-		// drop/timeout counters (DroppedUnservable via droppedAtDecodeKV; TimedOutRequests via
-		// pdDecodeTimedOutCount) ONLY and must contribute NO per-request metric entry —
-		// otherwise it is double-represented as both a drop and a latency sample, polluting
-		// the TTFT/E2E/scheduling-delay distributions (INV-PD-6). `served` folds that
-		// requirement into the projection gate below. A decode sub-request that emitted a
-		// first token and THEN timed out mid-generation WITHOUT an intervening preemption
-		// keeps a non-empty ITL, so it is still served: it keeps its TTFT, scheduling delay
-		// and request row (the user did receive that token), but gets no E2E or completion
-		// stamp, since it did not complete (the E2E block below).
-		servedFirstToken := parent.DecodeSubReq != nil && len(parent.DecodeSubReq.ITL) > 0
-		served := completed && servedFirstToken
+		// A one-token response has a first-token stamp but no inter-token gap.
+		// A timeout or the run horizon can leave either kind of partial response.
+		decode := parent.DecodeSubReq
+		served := decode != nil && (len(decode.ITL) > 0 || decode.TTFTSet)
+		if served && decode.TTFTSet && (decode.State == sim.StateTimedOut || parent.CompletionTime == 0) {
+			// Host processing can put the first token after a deadline or run cutoff
+			// even when the engine step that produced it happened before that time.
+			first := decode.ArrivalTime + decode.FirstTokenTime
+			switch {
+			case decode.State == sim.StateTimedOut:
+				served = first <= parent.CompletionTime
+			case c.config.Horizon > 0:
+				served = first <= c.config.Horizon
+			default:
+				logrus.Warnf("[cluster] projectPDMetrics: unfinished parent %s has no positive horizon; keeping observed output", pid)
+			}
+		}
 
 		// Read the decode sub-request's own per-instance measurements before the
 		// per-metric delete/rekey blocks below consume them (R1: no silent data
@@ -2066,28 +2145,37 @@ func (c *ClusterSimulator) projectPDMetrics() {
 		// Read prefill TTFT before deleting sub-request keys (R1: no silent data loss).
 		// Every TTFT sample is the fate-derived RequestTTFTs entry (DEV-9): there is no
 		// separate aggregate to keep in step, so a decode sub-request that was preempted and
-		// prefilled again (re-stamping its FirstTokenTime) leaves no residual here (#1628).
+		// prefilled again (re-stamping its FirstTokenTime) leaves no residual here (P/D preemption as a machine state is #2093).
 		// decodeDelay/hasDecodeDelay were read
 		// above (shared with the E2E block); RequestSchedulingDelays[dec] is not
 		// deleted until the scheduling-delay block below.
 		//
-		// Gate on `served` (terminal AND the decode sub-request emitted ≥1 token). A
+		// Gate on `served` (the decode sub-request emitted at least one token). A
 		// terminal-but-no-token parent — a decode-side drop (nil DecodeSubReq, both the
 		// transfer-start and late-drop paths) or a decode-timeout-while-queued (non-nil
 		// DecodeSubReq with empty ITL) — contributes NO parent TTFT (issue #1511,
-		// INV-PD-6). Before this fix such a parent was `completed == true` and fell to the
-		// prefill-only fallback, polluting the TTFT distribution with a phantom entry.
+		// INV-PD-6). The prefill-only fallback would give it a phantom TTFT.
 		prefillTTFT, hasPrefillTTFT := m.RequestTTFTs[pfx]
 		delete(m.RequestTTFTs, pfx)
 		delete(m.RequestTTFTs, dec)
 		if served {
-			// `served` guarantees DecodeSubReq != nil && len(ITL) > 0, so the decode
+			// `served` guarantees DecodeSubReq != nil and a surviving first token (an ITL
+			// entry, or a stamped first-token time for a one-token output), so the decode
 			// sub-request emitted a first token — including the case where it emitted that
 			// token and THEN timed out mid-generation (a genuine arrival→first-token span;
 			// the user did receive the token). The primary branch additionally needs the
 			// recorded decode scheduling delay; without it, fall back to the prefill-only
 			// TTFT (defensive — decode data partially unavailable).
-			if hasPrefillTTFT && hasDecodeDelay {
+			if len(parent.DecodeSubReq.ITL) == 0 || parent.DecodeSubReq.FirstTokenTime != 0 {
+				// The decode engine stamped the client's first token (an arrival-relative time, since the decode
+				// sub-request arrives with the parent, and the frame the preempted branch of the E2E above reads),
+				// so that is the TTFT. A one-token output has no first-step gap to rebuild it from. The sum below
+				// approximates it by the decode scheduling delay plus the first ITL entry, which is the gap after
+				// the first token: a decode sub-request preempted after its first token resumes much later, and
+				// re-admission re-stamps the scheduling delay, so the sum could pass the request's own E2E (a
+				// Result the validator refuses).
+				m.RequestTTFTs[pid] = float64(parent.DecodeSubReq.FirstTokenTime)
+			} else if hasPrefillTTFT && hasDecodeDelay {
 				firstDecodeStep := float64(parent.DecodeSubReq.ITL[0])
 				newTTFT := float64(decodeDelay) + firstDecodeStep
 				if newTTFT < 0 {
@@ -2147,6 +2235,7 @@ func (c *ClusterSimulator) projectPDMetrics() {
 			}
 			rm := sim.NewRequestMetrics(parent.OriginalRequest, float64(parent.ArrivalTime)/1e6)
 			rm.HandledBy = string(parent.DecodeInstanceID)
+			rm.NumPrefillTokens = int(parent.promptTokens) // its tokens are released (releaseParentTokens)
 			// The prompt's cache hit is the prefill instance's lookup.
 			rm.CachedLocalTokens, rm.CachedExternalTokens = prefillEntry.CachedLocalTokens, prefillEntry.CachedExternalTokens
 			// The parent completes when its decode sub-request does, on the decode instance,
@@ -2236,4 +2325,50 @@ func serverSeriesOfEngines(insts []*InstanceSimulator) *sim.ServerSeriesOutput {
 		out.Engines = append(out.Engines, block.Engines...)
 	}
 	return out
+}
+
+// setPendingPrefill registers a prefill sub-request for completion detection on the instance its
+// parent names.
+func (c *ClusterSimulator) setPendingPrefill(subReqID, parentID string) {
+	c.pendingPrefillCompletions[subReqID] = parentID
+	if parent := c.parentRequests[parentID]; parent != nil {
+		inst := string(parent.PrefillInstanceID)
+		if c.pendingPrefillByInstance[inst] == nil {
+			c.pendingPrefillByInstance[inst] = map[string]string{}
+		}
+		c.pendingPrefillByInstance[inst][subReqID] = parentID
+	}
+}
+
+// clearPendingPrefill removes a prefill sub-request from detection.
+func (c *ClusterSimulator) clearPendingPrefill(subReqID string) {
+	if parentID, ok := c.pendingPrefillCompletions[subReqID]; ok {
+		if parent := c.parentRequests[parentID]; parent != nil {
+			delete(c.pendingPrefillByInstance[string(parent.PrefillInstanceID)], subReqID)
+		}
+		delete(c.pendingPrefillCompletions, subReqID)
+	}
+}
+
+// setPendingDecode registers a decode sub-request for completion detection on the instance its
+// parent names.
+func (c *ClusterSimulator) setPendingDecode(subReqID, parentID string) {
+	c.pendingDecodeCompletions[subReqID] = parentID
+	if parent := c.parentRequests[parentID]; parent != nil {
+		inst := string(parent.DecodeInstanceID)
+		if c.pendingDecodeByInstance[inst] == nil {
+			c.pendingDecodeByInstance[inst] = map[string]string{}
+		}
+		c.pendingDecodeByInstance[inst][subReqID] = parentID
+	}
+}
+
+// clearPendingDecode removes a decode sub-request from detection.
+func (c *ClusterSimulator) clearPendingDecode(subReqID string) {
+	if parentID, ok := c.pendingDecodeCompletions[subReqID]; ok {
+		if parent := c.parentRequests[parentID]; parent != nil {
+			delete(c.pendingDecodeByInstance[string(parent.DecodeInstanceID)], subReqID)
+		}
+		delete(c.pendingDecodeCompletions, subReqID)
+	}
 }

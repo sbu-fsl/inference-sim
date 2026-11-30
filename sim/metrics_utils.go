@@ -11,9 +11,12 @@ type IntOrFloat64 interface {
 
 // Individual request metrics for the JSON log
 type RequestMetrics struct {
-	ArrivedAt         float64 `json:"arrived_at"`
-	ID                string  `json:"requestID"`
-	NumPrefillTokens  int     `json:"num_prefill_tokens"`
+	ArrivedAt        float64 `json:"arrived_at"`
+	ID               string  `json:"requestID"`
+	NumPrefillTokens int     `json:"num_prefill_tokens"`
+	// NumDecodeTokens is the count of output tokens the request emitted, set at completion and
+	// zero until then. It is never the sampled output length, which only the engine's stop check,
+	// the trace writer and replay may read (DEV-13).
 	NumDecodeTokens   int     `json:"num_decode_tokens"`
 	TTFT              float64 `json:"ttft_ms"`
 	ITL               float64 `json:"itl_ms"`
@@ -33,7 +36,7 @@ type RequestMetrics struct {
 	// Outcome reads as the request ended. Absent for every other workload.
 	Agentic *AgenticTag `json:"agentic,omitempty"`
 	// OutputTokens is the count the request emitted (aiperf's OSL), set at completion. It
-	// differs from NumDecodeTokens, the oracle count, for a length-capped request.
+	// is the same count as NumDecodeTokens.
 	OutputTokens int `json:"output_tokens,omitempty"`
 
 	// CachedLocalTokens and CachedExternalTokens are the prompt tokens the device prefix cache and
@@ -88,7 +91,6 @@ func NewRequestMetrics(req *Request, arrivedAt float64) RequestMetrics {
 		ID:               req.ID,
 		ArrivedAt:        arrivedAt,
 		NumPrefillTokens: int(req.InputLen()),
-		NumDecodeTokens:  len(req.OutputTokens),
 		SLOClass:         req.SLOClass,
 		TenantID:         req.TenantID,
 		HandledBy:        req.AssignedInstance,
@@ -166,8 +168,8 @@ type PrefixCacheRecord struct {
 	Note                 string      `json:"note,omitempty"`
 }
 
-// BuildVersions are the module versions a results file was produced by: BLIS itself and the
-// blis-latency-kernel and blis-schemas releases it was built against.
+// BuildVersions are the versions a results file was produced by: BLIS itself and the
+// cost-model kernel and schemas, which are packages of the same module and so carry its version.
 type BuildVersions struct {
 	BLIS    string `json:"blis_version"`
 	Kernel  string `json:"kernel_version"`
@@ -223,6 +225,35 @@ type AcceptanceEntry struct {
 	// whether they were derived from AL by vLLM's minimum-variance schedule rather than stated.
 	PerPositionRates []float64 `json:"per_position_rates"`
 	RatesDerived     bool      `json:"rates_derived"`
+	// The fields below are the substrate's record of the resolution
+	// (result.AcceptanceProperty), carried field for field so the results file and the Result
+	// agree.
+	//
+	// Step is how a profile lookup found its value: "exact", or the borrowing step that supplied
+	// it (design D8). Differed names each key field in which a borrowed profile differs from the
+	// run's, KRule how a borrowed value was brought to the run's K, and Profiles every profile the
+	// value was read from, as set and key. All are empty for a stated value; Differed and KRule
+	// are empty for an exact match.
+	Step     string   `json:"step,omitempty"`
+	Differed []string `json:"differed,omitempty"`
+	KRule    string   `json:"k_rule,omitempty"`
+	Profiles []string `json:"profiles,omitempty"`
+	// RatesSchedule names how derived rates were derived, an estimate the run assumed:
+	// "minimum_variance" (the engine's schedule for forced acceptance) or "natural_decay" (the
+	// registry's measured decay for the method, named by RatesShape). Empty when stated.
+	RatesSchedule string `json:"rates_schedule,omitempty"`
+	// RatesShape is the fitted shape a natural_decay schedule used; nil otherwise.
+	RatesShape *AcceptanceRatesShape `json:"rates_shape,omitempty"`
+}
+
+// AcceptanceRatesShape is a fitted decay shape (the substrate's result.RatesShape): the profile
+// set that holds it, the speculative method it was fitted to ("" for every method's), its decay
+// exponent, and how the exponent was obtained.
+type AcceptanceRatesShape struct {
+	Set               string  `json:"set"`
+	SpeculativeMethod string  `json:"speculative_method,omitempty"`
+	DecayExponent     float64 `json:"decay_exponent"`
+	Method            string  `json:"method"`
 }
 
 // ScenarioOverride is one setting a run took from somewhere other than its scenario.
@@ -235,7 +266,7 @@ type ScenarioOverride struct {
 
 // CatalogProvenance attributes a --metrics-path file to the catalog that produced it (#1732).
 // Path is the catalog directory a path named, or "embedded" for the copy compiled into the
-// pinned blis-substrate release; Revision is the catalog's combined content hash (design §3.3);
+// pinned the substrate release; Revision is the catalog's combined content hash (design §3.3);
 // Dirty is true when an overlay changed the catalog.
 type CatalogProvenance struct {
 	Path     string `json:"path"`

@@ -17,29 +17,26 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 
-	blisschemas "github.com/inference-sim/blis-substrate/contracts"
-	"github.com/inference-sim/blis-substrate/contracts/embed"
-	"github.com/inference-sim/blis-substrate/contracts/spec/deployment"
-	"github.com/inference-sim/blis-substrate/contracts/spec/measurement"
-	"github.com/inference-sim/blis-substrate/contracts/spec/result"
-	"github.com/inference-sim/blis-substrate/contracts/spec/scenario"
-	"github.com/inference-sim/blis-substrate/contracts/spec/trace"
-	schemaworkload "github.com/inference-sim/blis-substrate/contracts/spec/workload"
-	"github.com/inference-sim/blis-substrate/load"
+	blisschemas "github.com/inference-sim/inference-sim/substrate/contracts"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/deployment"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/measurement"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/result"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/scenario"
+	"github.com/inference-sim/inference-sim/substrate/contracts/spec/trace"
+	schemaworkload "github.com/inference-sim/inference-sim/substrate/contracts/spec/workload"
+	"github.com/inference-sim/inference-sim/substrate/load"
+	embed "github.com/llm-d/llm-d-router/blisembed"
 
 	sim "github.com/inference-sim/inference-sim/sim"
 	"github.com/inference-sim/inference-sim/sim/cluster"
 	"github.com/inference-sim/inference-sim/sim/workload"
 )
 
-// Module paths whose versions a Result records.
-const (
-	modulePathSubstrate = "github.com/inference-sim/blis-substrate"
-	modulePathRouter    = "github.com/llm-d/llm-d-router"
-	modulePathEngine    = "github.com/inference-sim/blis-vllm"
-)
+// Module path whose version a Result records beyond this module's own.
+const modulePathRouter = "github.com/llm-d/llm-d-router"
 
 // resultRevisions are the versions of the BLIS modules the run was built from.
 func resultRevisions() result.Revisions {
@@ -47,19 +44,19 @@ func resultRevisions() result.Revisions {
 	return revisionsFrom(info)
 }
 
-// revisionsFrom is resultRevisions over given build information, for tests. A module the build
-// information does not carry is "unknown" for the simulator and the substrate, which the
-// document requires, and empty for the others.
+// revisionsFrom is resultRevisions over given build information, for tests. The substrate and
+// the engines are packages of the simulator's module, so the substrate and engine_module
+// revisions are the simulator's own build; only the router fork is a separate module. A module
+// the build information does not carry is "unknown" for the simulator and the substrate, which
+// the document requires.
 func revisionsFrom(info *debug.BuildInfo) result.Revisions {
 	v := versionsFrom(info)
-	r := result.Revisions{Simulator: v.BLIS, Substrate: v.Schemas}
+	r := result.Revisions{Simulator: v.BLIS, Substrate: v.Schemas, LLMD: llmdCommit()}
 	if info != nil {
+		r.EngineModule = v.BLIS
 		for _, dep := range info.Deps {
-			switch dep.Path {
-			case modulePathRouter:
+			if dep.Path == modulePathRouter {
 				r.Router = depVersion(dep)
-			case modulePathEngine:
-				r.EngineModule = depVersion(dep)
 			}
 		}
 	}
@@ -88,8 +85,8 @@ var releaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
 // resultData is the Result's record of the catalog and registry the run read (design §3.3,
 // X8): each one's source, content hash, overlay hashes and combined hash, the build, and
 // whether the run used released data. Released data is a tagged simulator release that read
-// the embedded copy of both with no overlay; the release's stack.json names the substrate tag
-// whose embedded hashes these are.
+// the embedded copy of both with no overlay; the embedded data is the release's own substrate/
+// directory.
 func resultData(d *load.Data) result.Data {
 	out := result.Data{Catalog: d.Catalog.Result(), Registry: d.Registry.Result(), Build: resultBuild()}
 	out.ReleasedData = out.Build != result.BuildUnreleased &&
@@ -101,7 +98,7 @@ func resultData(d *load.Data) result.Data {
 // resultScenarioDocs reads the scenario and deployment the run used, through blis-schemas' own
 // strict bundle loader (the same decoding the kernel applies).
 func resultScenarioDocs() (resultDocs, error) {
-	path := filepath.Join(kernelScenarioDir, kernelScenario)
+	path := engineScenarioPath() // the SGLang scenario itself, not its host-side twin
 	sc, dep, err := blisschemas.LoadBundle(path)
 	if err != nil {
 		return resultDocs{}, fmt.Errorf("re-reading the scenario for the Result document: %w", err)
@@ -228,6 +225,7 @@ func resultLedger(cs *cluster.ClusterSimulator) result.Requests {
 	t := cs.Fates().Tally()
 	q := result.Requests{
 		Generated:         t.Created,
+		PlannedNotIssued:  t.PlannedNotIssued,
 		Completed:         t.ByFate[sim.FateCompleted],
 		TimedOut:          t.ByFate[sim.FateTimedOut],
 		InFlightAtHorizon: t.ByFate[sim.FateInFlightAtHorizon],
@@ -247,17 +245,71 @@ func resultLedger(cs *cluster.ClusterSimulator) result.Requests {
 }
 
 // runGPUs is the number of GPUs the run's instances occupy: each instance its own pool's
-// tensor x pipeline x prefill-context-parallel width, the GPUs one engine replica spans.
+// tensor x pipeline x prefill-context-parallel x data-parallel width, the GPUs one engine
+// instance (a whole data-parallel group) spans.
 // An instance whose role names no pool (a test cluster) counts its tensor-parallel degree.
 func runGPUs(cs *cluster.ClusterSimulator, dep *deployment.Deployment) int {
+	all, _ := runGPUsByRole(cs, dep)
+	return all
+}
+
+// runDecodeGPUs is the GPUs of the decode pool's instances, 0 for a run with none.
+func runDecodeGPUs(cs *cluster.ClusterSimulator, dep *deployment.Deployment) int {
+	_, decode := runGPUsByRole(cs, dep)
+	return decode
+}
+
+// runGPUsByRole is runGPUs, and the part of it the decode instances occupy.
+func runGPUsByRole(cs *cluster.ClusterSimulator, dep *deployment.Deployment) (all, decode int) {
+	gpus, isDecode := instanceGPUs(cs, dep)
+	for id, g := range gpus {
+		all += g
+		if isDecode[id] {
+			decode += g
+		}
+	}
+	return all, decode
+}
+
+// poolGPUs is the GPUs one instance of each pool role occupies, tp x pp x pcp x dp
+// (sim.GPUsPerInstance): the one count node-pool placement, node span, cost and the Result's GPU
+// totals read. Empty without a deployment.
+func poolGPUs(dep *deployment.Deployment) map[deployment.Role]int {
 	perRole := map[deployment.Role]int{}
 	if dep != nil {
 		for _, p := range dep.Pools {
-			perRole[p.Role] = max(p.Parallel.TP, 1) * max(p.Parallel.PP, 1) * max(p.Parallel.PCP, 1)
+			perRole[p.Role] = sim.GPUsPerInstance(p.Parallel.TP, p.Parallel.PP, p.Parallel.PCP, p.Parallel.DP)
 		}
 	}
+	return perRole
+}
+
+// stateInstanceGPUs states in config the GPUs one instance of each pool occupies, so a node pool
+// reserves, spans and bills an instance for its whole layout and not its tensor-parallel degree
+// alone (#2260). A role the deployment has no pool for keeps the unstated count (its TP).
+func stateInstanceGPUs(config *cluster.DeploymentConfig) {
+	docs, err := resultScenarioDocs()
+	if err != nil {
+		logrus.Fatalf("%v", err)
+	}
+	perRole := poolGPUs(docs.Deployment)
+	if g, ok := perRole[deployment.RoleColocated]; ok {
+		config.GPUs = g
+	}
+	if g, ok := perRole[deployment.RolePrefill]; ok && config.Roles.Prefill != nil {
+		config.Roles.Prefill.GPUs = g
+	}
+	if g, ok := perRole[deployment.RoleDecode]; ok && config.Roles.Decode != nil {
+		config.Roles.Decode.GPUs = g
+	}
+}
+
+// instanceGPUs is the GPUs each instance occupies, by instance id, and which of them are
+// decode instances.
+func instanceGPUs(cs *cluster.ClusterSimulator, dep *deployment.Deployment) (gpus map[string]int, decode map[string]bool) {
+	perRole := poolGPUs(dep)
+	gpus, decode = map[string]int{}, map[string]bool{}
 	membership := cs.PoolMembership()
-	n := 0
 	for _, inst := range cs.Instances() {
 		role := deployment.RoleColocated
 		if r, ok := membership[string(inst.ID())]; ok {
@@ -268,13 +320,14 @@ func runGPUs(cs *cluster.ClusterSimulator, dep *deployment.Deployment) int {
 				role = deployment.RoleDecode
 			}
 		}
-		if g, ok := perRole[role]; ok {
-			n += g
-		} else {
-			n += max(inst.TPDegree, 1)
+		g, ok := perRole[role]
+		if !ok {
+			g = max(inst.TPDegree, 1)
 		}
+		gpus[string(inst.ID())] = g
+		decode[string(inst.ID())] = role == deployment.RoleDecode
 	}
-	return n
+	return gpus, decode
 }
 
 // engineSection is what the engine side of the run reported: under "cluster" the aggregate
@@ -283,7 +336,7 @@ func runGPUs(cs *cluster.ClusterSimulator, dep *deployment.Deployment) int {
 // prefix-cache hit rate, the acceptance record and the server series), under each pool role
 // its resolved prefix-cache record, and under "instances" each instance's own figures by id.
 func engineSection(m *sim.Metrics, sum sim.MeasuredSummary, raw *cluster.RawMetrics, series *sim.ServerSeriesOutput,
-	prefix map[string]sim.PrefixCacheRecord, acceptance *sim.AcceptanceRecord, perInstance map[string]any, agentic any) map[string]any {
+	prefix map[string]sim.PrefixCacheRecord, acceptance *sim.AcceptanceRecord, poolAcceptance map[string]*sim.AcceptanceRecord, perInstance map[string]any, agentic any) map[string]any {
 	c := map[string]any{
 		"preemptions":                        m.PreemptionCount,
 		"kv_allocation_failures":             m.KVAllocationFailures,
@@ -318,7 +371,7 @@ func engineSection(m *sim.Metrics, sum sim.MeasuredSummary, raw *cluster.RawMetr
 	if len(whole.Adapters) > 0 {
 		c["adapters"] = toGeneric(whole.Adapters)
 	}
-	// The whole-run figures stdout printed before the Result (blis-schemas#41 section A: "whole-run
+	// The whole-run figures stdout printed before the Result (inference-sim/inference-sim#2467 section A: "whole-run
 	// values, when wanted, are a second named window"; schema v1 states one window, so they are
 	// the engine's): latencies over every completed request, the per-decode-step interval the
 	// legacy itl_* keys held, and the rates over the simulated run.
@@ -345,21 +398,144 @@ func engineSection(m *sim.Metrics, sum sim.MeasuredSummary, raw *cluster.RawMetr
 	for role, rec := range prefix {
 		out[role] = map[string]any{"prefix_cache": toGeneric(rec)}
 	}
+	// Pools that draft differently each state their own acceptance (inference-sim#2125); the
+	// cluster states none then, as there is no one acceptance of the run.
+	for role, rec := range poolAcceptance {
+		section, _ := out[role].(map[string]any)
+		if section == nil {
+			section = map[string]any{}
+			out[role] = section
+		}
+		section["acceptance"] = toGeneric(rec)
+	}
 	return out
 }
 
-// instanceSections are each engine instance's own whole-run figures, keyed by instance id,
-// as a multi-instance run printed them: the MetricsOutput of that instance.
-func instanceSections(cs *cluster.ClusterSimulator) map[string]any {
+// instanceSections are each engine instance's own figures, keyed by instance id, as a
+// multi-instance run printed them: the whole-run MetricsOutput of that instance, and under
+// "measured_window" the same instance's figures over the run's measured window, so a consumer can
+// judge the worst instance on the window and not on the warmup-inflated whole run (#2087). The
+// window is the aggregate's (sum), and the figures are the definitions of the cluster's, taken
+// over the requests this instance served (Metrics.SummaryOver, as the breakdowns do). A run with
+// no measured window states none.
+//
+// A disaggregated run's instances hold sub-request records (a prefill leg and a decode leg per
+// user request), which are not what a user measured, so its figures are the user-level records
+// the cluster's own figures use (ClusterSimulator.projectPDMetrics), selected per instance
+// (instanceUserWindow): a decode instance states the user requests it completed, and a prefill
+// instance the user requests it prefilled.
+func instanceSections(cs *cluster.ClusterSimulator, sum sim.MeasuredSummary) map[string]any {
 	insts := cs.Instances()
 	if len(insts) <= 1 {
 		return nil
 	}
+	// In a disaggregated run, the parent ids each prefill-only instance prefilled.
+	roles := cs.PoolMembership()
+	var prefilled map[string]map[string]bool
+	if roles != nil {
+		prefilled = map[string]map[string]bool{}
+		for _, p := range cs.ParentRequests() {
+			id := string(p.PrefillInstanceID)
+			if prefilled[id] == nil {
+				prefilled[id] = map[string]bool{}
+			}
+			prefilled[id][p.ID] = true
+		}
+	}
 	out := make(map[string]any, len(insts))
 	for _, inst := range insts {
-		out[string(inst.ID())] = toGeneric(inst.Metrics().BuildOutput(string(inst.ID())))
+		id := string(inst.ID())
+		block := toGeneric(inst.Metrics().BuildOutput(id))
+		if m, ok := block.(map[string]any); ok && sum.MeasuredWindowS > 0 {
+			m["measured_window"] = instanceMeasuredWindow(cs, inst, sum, roles, prefilled)
+		}
+		out[id] = block
 	}
 	return out
+}
+
+// instanceMeasuredWindow is one instance's measured_window block. In a colocated run the
+// instance's own records are the users' and the figures are taken from them. In a disaggregated
+// run they are taken from the user-level records of the aggregate:
+//
+//   - an instance that completed requests (a decode instance, or any instance serving a request
+//     whole) states the user requests it completed: their TTFT and E2E are the user's, from
+//     arrival, and measured_completed_requests counts them, so the instances' counts add up to
+//     the window's;
+//   - an instance that only prefilled states the user requests it prefilled, as those users saw
+//     them: their TTFT and E2E include the decode leg, so a slow prefill instance shows in its
+//     users' latency. It completes no request (measured_completed_requests is 0), produces no
+//     token (output_tok_s is 0) and has no inter-token gaps; measured_user_requests is the number
+//     of requests behind its figures. A request is counted once under measured_completed_requests
+//     and once more under the measured_user_requests of its prefill instance, which is why the
+//     latter is a separate key.
+//
+// An instance of a shared prefill-decode pool takes the first reading (it completes requests).
+// A disaggregated instance states its pool role and measured_user_requests, so a reader can tell
+// the semantics apart; a colocated instance states neither (its block is as it was, plus the
+// time-per-output-token and inter-token figures).
+func instanceMeasuredWindow(cs *cluster.ClusterSimulator, inst *cluster.InstanceSimulator, sum sim.MeasuredSummary, roles map[string]cluster.PoolRole, prefilled map[string]map[string]bool) map[string]any {
+	id := string(inst.ID())
+	// The cluster's inter-token figures keep a request only when it completes by an explicit window's
+	// end; a derived window ends at the last completion and cuts nothing.
+	var gapEnd int64
+	if sum.MeasuredWindowSource == sim.WindowSourceExplicit {
+		gapEnd = sum.WindowEndUs
+	}
+	if roles == nil {
+		w := inst.Metrics().SummaryOver(func(sim.RequestMetrics) bool { return true }, sum.WindowStartUs, sum.WindowEndUs)
+		mw := measuredWindowFigures(sum, w)
+		addClientITL(mw, inst.Metrics().ClientITLOver(gapEnd))
+		return mw
+	}
+	agg := cs.AggregatedMetrics()
+	role := roles[id]
+	if role.Has(cluster.PoolRolePrefill) && !role.Has(cluster.PoolRoleDecode) {
+		mine := prefilled[id]
+		w := agg.SummaryOver(func(rm sim.RequestMetrics) bool { return mine[rm.ID] }, sum.WindowStartUs, sum.WindowEndUs)
+		mw := measuredWindowFigures(sum, w)
+		mw["role"] = "prefill"
+		mw["measured_user_requests"] = w.MeasuredCompletedRequests
+		mw["measured_completed_requests"] = 0
+		mw["output_tok_s"] = 0.0
+		return mw
+	}
+	w := agg.SummaryOver(func(rm sim.RequestMetrics) bool { return rm.HandledBy == id }, sum.WindowStartUs, sum.WindowEndUs)
+	mw := measuredWindowFigures(sum, w)
+	mw["role"] = role.String()
+	mw["measured_user_requests"] = w.MeasuredCompletedRequests
+	addClientITL(mw, inst.Metrics().ClientITLOver(gapEnd))
+	return mw
+}
+
+// measuredWindowFigures are the window bounds and the request-level figures of w, the
+// definitions of the cluster's: TTFT, E2E, output throughput and time per output token.
+func measuredWindowFigures(sum, w sim.MeasuredSummary) map[string]any {
+	mw := map[string]any{
+		"window_start_us": sum.WindowStartUs, "window_end_us": sum.WindowEndUs,
+		"measured_completed_requests": w.MeasuredCompletedRequests,
+		"ttft_mean_ms":                w.TTFTMeanMs, "ttft_p50_ms": w.TTFTP50Ms, "ttft_p90_ms": w.TTFTP90Ms, "ttft_p95_ms": w.TTFTP95Ms, "ttft_p99_ms": w.TTFTP99Ms,
+		"e2e_mean_ms": w.E2EMeanMs, "e2e_p50_ms": w.E2EP50Ms, "e2e_p90_ms": w.E2EP90Ms, "e2e_p95_ms": w.E2EP95Ms, "e2e_p99_ms": w.E2EP99Ms,
+		"output_tok_s": w.OutputThroughputTokS,
+		// The time per output token, (latency - TTFT) / (OSL - 1) per request (the cluster's
+		// tpot_*): a request of one token has none, so tpot_samples can be below the requests.
+		"tpot_samples": w.RequestITLCount,
+	}
+	if w.RequestITLCount > 0 {
+		mw["tpot_mean_ms"], mw["tpot_p50_ms"], mw["tpot_p90_ms"] = w.RequestITLMeanMs, w.RequestITLP50Ms, w.RequestITLP90Ms
+		mw["tpot_p95_ms"], mw["tpot_p99_ms"] = w.RequestITLP95Ms, w.RequestITLP99Ms
+	}
+	return mw
+}
+
+// addClientITL adds the client-observed inter-token latency (the cluster's itl_*) an instance
+// streamed over the window; none when it streamed no gap.
+func addClientITL(mw map[string]any, g sim.ClientITL) {
+	mw["itl_samples"] = g.Count
+	if g.Count > 0 {
+		mw["itl_mean_ms"], mw["itl_p50_ms"], mw["itl_p90_ms"] = g.MeanMs, g.P50Ms, g.P90Ms
+		mw["itl_p95_ms"], mw["itl_p99_ms"] = g.P95Ms, g.P99Ms
+	}
 }
 
 // schedulingDelayP99 is the p99 of per-request scheduling delay in ms, as MetricsOutput
@@ -391,14 +567,22 @@ func routerSection(req embed.Requirements, shed map[string]int, anomalies *clust
 	return r
 }
 
-// kernelSection is the latency kernel's per-pool coefficient provenance.
-func kernelSection(p map[string]sim.KernelPoolProvenance) map[string]any {
+// kernelSection is the latency kernel's per-pool report: the coefficient provenance and, under
+// "memory", the memory breakdown the pool's KV capacity was derived from (memorySection). A
+// pool with no breakdown reports its provenance alone.
+func kernelSection(p map[string]sim.KernelPoolProvenance, mem map[string]poolMemory) map[string]any {
 	if len(p) == 0 {
 		return nil
 	}
 	out := map[string]any{}
 	for role, prov := range p {
-		out[role] = toGeneric(prov)
+		section := toGeneric(prov)
+		if pm, ok := mem[role]; ok {
+			if m, isMap := section.(map[string]any); isMap {
+				m["memory"] = toGeneric(pm)
+			}
+		}
+		out[role] = section
 	}
 	return out
 }

@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	cengine "github.com/inference-sim/blis-vllm/compat/engine"
+	cengine "github.com/inference-sim/inference-sim/engines/vllm/core/runconfig"
 )
 
 // The cluster's per-role configuration (DeploymentConfig.Roles): a P/D pool's instances are
@@ -31,7 +31,7 @@ func newHeterogeneousDeploymentConfig(prefillKV, decodeKV int64) DeploymentConfi
 	prefill, decode := pdSimConfig(), pdSimConfig()
 	prefill.TotalKVBlocks, decode.TotalKVBlocks = prefillKV, decodeKV
 	d := withRoles(compatDeployment(pdSimConfig(), 4), &prefill, &decode)
-	d.PrefillInstances, d.DecodeInstances, d.PDTransferTime = 2, 2, testPDTransferTime
+	d.PrefillInstances, d.DecodeInstances, d.InstanceEndpoint = 2, 2, testInstanceEndpoint
 	return d
 }
 
@@ -66,6 +66,7 @@ func TestResolveConfigForRole_EachRoleTakesItsPoolsConfiguration(t *testing.T) {
 // INV-P2-1: each instance's engine holds its pool's KV capacity before the run (FreeKVBlocks),
 // and a run of the heterogeneous deployment disaggregates and completes.
 func TestINV_P2_1_PoolConfigConsistency(t *testing.T) {
+	skipRetiredEngine(t, "the engine reserves a null block, so free blocks differ by one")
 	const prefillKV, decodeKV = 20000, 5000
 	cs := newTestCluster(newHeterogeneousDeploymentConfig(prefillKV, decodeKV), NewSliceRequestSource(newTestRequests(5)), nil)
 	membership := cs.PoolMembership()
@@ -97,7 +98,7 @@ func TestINV_P2_1_RequestConservation(t *testing.T) {
 // instance carrying both role bits.
 func TestNewClusterSimulator_PureSharedCluster(t *testing.T) {
 	d := compatDeployment(pdSimConfig(), 3)
-	d.SharedInstances, d.PDTransferTime = 3, testPDTransferTime
+	d.SharedInstances, d.InstanceEndpoint = 3, testInstanceEndpoint
 	cs := newTestCluster(d, NewSliceRequestSource(nil), nil)
 	if !cs.poolsConfigured() {
 		t.Error("pure-shared cluster should have poolsConfigured() == true")

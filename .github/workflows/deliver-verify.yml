@@ -24,7 +24,9 @@ name: Deliver — Verify
 #
 # SECURITY: the only checkout into the WORKSPACE is the DEFAULT BRANCH, so scripts/ and
 # .archon-version always come from trusted code. The PR's code never EXECUTES on the self-hosted
-# runner — ci.yml runs it on ephemeral hosted runners instead. Since #1715 the qa-review answerer
+# runner. ci.yml runs it on ephemeral runners instead: hosted, or one-job pods on the cluster
+# (k8s/ci), which hold no secrets and cannot reach the cluster's own networks. Since
+# #1715 the qa-review answerer
 # (and since #1716 the adjudicator that replaces it on a re-verify)
 # must READ the PR head, so it is checked out into an ephemeral `--detach` worktree under
 # $RUNNER_TEMP and the agents run with `--no-exec`, which drops their `go` build/test tool: the PR's
@@ -235,7 +237,8 @@ jobs:
           && github.event.pull_request.head.repo.full_name == github.repository
         )
       )
-    runs-on: [self-hosted]
+    # The agent runners, which alone may reach LiteLLM (k8s/agents).
+    runs-on: blis-ci-agents
     # Generous: the full test suite plus an archon build plus an agent review. The single
     # self-hosted runner is a known contention point, tracked as a follow-up on #1654.
     timeout-minutes: 120
@@ -249,7 +252,7 @@ jobs:
       # Deliberately NOT the implement phase's model. Reviewer and implementer being different
       # models is what keeps this from being an agent grading its own homework. Override with
       # the DELIVER_VERIFY_MODEL repository variable.
-      DELIVER_MODEL: ${{ vars.DELIVER_VERIFY_MODEL || 'claude-sonnet-4-6' }}
+      DELIVER_MODEL: ${{ vars.DELIVER_VERIFY_MODEL || 'aws/claude-opus-5-5' }}
       MAX_ROUNDS: ${{ vars.DELIVER_MAX_ROUNDS || '3' }}
 
     steps:
@@ -494,10 +497,8 @@ jobs:
       # its `go` build/test tool from both the implementation map and the advertised schema, and
       # the worktree is removed in an always-run cleanup. Go is still installed here, but only to
       # build archon.
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: ./.github/actions/go-toolchain
         if: steps.paused.outputs.paused == 'false'
-        with:
-          go-version-file: go.mod
 
       # THE required checks, produced by the repository's real CI on the delivery branch.
       #
@@ -998,7 +999,7 @@ jobs:
             ```
 
             Weigh the contracts as body + refinements, per
-            @docs/contributing/pr-workflow.md Step 1.5: a refinement overrides the body on any
+            @.github/agent-prompts/pr-workflow.md Step 1.5: a refinement overrides the body on any
             point it addresses, and the later of two conflicting refinements wins. Do NOT raise a
             divergence from the body as a finding when a refinement authorised it — say which
             refinement you read. TARGET BRANCH, `archon-plan:` and `Depends on:` stay BODY-ONLY.
