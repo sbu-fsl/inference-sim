@@ -8,13 +8,20 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
-
-	"github.com/inference-sim/inference-sim/engines/vllm/core/connector/offloading"
 )
 
 // kvRestoreConfigPath is --kv-restore-config, shared by run and replay: the HotStorage '26
 // restore-versus-recompute policy for the engine's CPU-tier hits (offloading.Restore). Unset is
-// vLLM's own behaviour, restore every hit, and output is unchanged (INV-6).
+// vLLM's own behaviour, restore every hit, and output is unchanged (INV-6). The engine validates
+// the policy (its name, the SLO pair) when it is installed; the host names no engine type.
+// kvRestore is what reaches the engine: the policy, the recompute rate in tokens/s and io_aware's
+// SLO (both 0: none).
+type kvRestore struct {
+	Policy                  string
+	RecomputeTokensPerSec   float64
+	P95Seconds, RequestRate float64
+}
+
 var kvRestoreConfigPath string
 
 func registerKVRestoreFlags(cmd *cobra.Command) {
@@ -35,37 +42,32 @@ type kvRestoreFile struct {
 	RequestRate   float64  `yaml:"request_rate"`
 }
 
-// loadKVRestore reads a policy for an instance of tp GPUs. The engine fills its load pricer.
-func loadKVRestore(path string, tp int) (offloading.Restore, error) {
+// loadKVRestore reads a policy for an instance of tp GPUs.
+func loadKVRestore(path string, tp int) (kvRestore, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return offloading.Restore{}, err
+		return kvRestore{}, err
 	}
 	var f kvRestoreFile
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&f); err != nil {
-		return offloading.Restore{}, fmt.Errorf("kv restore config %s: %w", path, err)
+		return kvRestore{}, fmt.Errorf("kv restore config %s: %w", path, err)
 	}
 	eta := 0.5 // the HS simulator's ModelPreset default
 	if f.GPUEta != nil {
 		eta = *f.GPUEta
 	}
 	if !(f.PeakTFLOPS > 0 && f.ActiveParamsB > 0 && eta > 0 && eta <= 1) {
-		return offloading.Restore{}, fmt.Errorf("kv restore config %s: needs peak_tflops > 0, active_params_b > 0 "+
+		return kvRestore{}, fmt.Errorf("kv restore config %s: needs peak_tflops > 0, active_params_b > 0 "+
 			"and gpu_eta in (0, 1]", path)
 	}
-	r := offloading.Restore{Policy: f.Policy, P95Seconds: f.P95Seconds, RequestRate: f.RequestRate,
-		RecomputeTokensPerSec: f.PeakTFLOPS * 1e12 * float64(tp) * eta / (2 * f.ActiveParamsB * 1e9),
-		LoadSeconds:           func(int) float64 { return 0 }} // validated here; the engine replaces it
-	if err := r.Validate(); err != nil {
-		return offloading.Restore{}, fmt.Errorf("kv restore config %s: %w", path, err)
-	}
-	return r, nil
+	return kvRestore{Policy: f.Policy, P95Seconds: f.P95Seconds, RequestRate: f.RequestRate,
+		RecomputeTokensPerSec: f.PeakTFLOPS * 1e12 * float64(tp) * eta / (2 * f.ActiveParamsB * 1e9)}, nil
 }
 
 // kvRestoreFor loads --kv-restore-config for an instance of tp GPUs, nil when unset.
-func kvRestoreFor(tp int) *offloading.Restore {
+func kvRestoreFor(tp int) *kvRestore {
 	if kvRestoreConfigPath == "" {
 		return nil
 	}
@@ -77,17 +79,17 @@ func kvRestoreFor(tp int) *offloading.Restore {
 }
 
 // applyKVRestore installs r on eng, refusing an engine that takes none or rejects it.
-func applyKVRestore(eng any, r *offloading.Restore) error {
+func applyKVRestore(eng any, r *kvRestore) error {
 	if r == nil {
 		return nil
 	}
 	s, ok := eng.(interface {
-		SetRestorePolicy(offloading.Restore) error
+		SetRestorePolicy(policy string, recomputeTokensPerSec, p95Seconds, requestRate float64) error
 	})
 	if !ok {
 		return fmt.Errorf("--kv-restore-config: the engine takes no restore policy")
 	}
-	if err := s.SetRestorePolicy(*r); err != nil {
+	if err := s.SetRestorePolicy(r.Policy, r.RecomputeTokensPerSec, r.P95Seconds, r.RequestRate); err != nil {
 		return fmt.Errorf("--kv-restore-config: %w", err)
 	}
 	return nil

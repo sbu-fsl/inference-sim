@@ -4,8 +4,6 @@ import (
 	"testing"
 
 	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
-
-	"github.com/inference-sim/inference-sim/engines/vllm/core/connector/offloading"
 )
 
 // xferPricer prices steps at 100 µs and a transfer at 10 µs a block.
@@ -34,7 +32,7 @@ func TestRestorePolicyDecidesTheLoad(t *testing.T) {
 	}{{"restore", true}, {"recompute", false}} {
 		t.Run(c.policy, func(t *testing.T) {
 			e := xferEngine(t, cpuTier+tightGPU)
-			if err := e.SetRestorePolicy(offloading.Restore{Policy: c.policy, RecomputeTokensPerSec: 1e6}); err != nil {
+			if err := e.SetRestorePolicy(c.policy, 1e6, 0, 0); err != nil {
 				t.Fatal(err)
 			}
 			a := req("a", 96, 2)
@@ -92,11 +90,16 @@ func TestRestorePolicyDecidesTheLoad(t *testing.T) {
 }
 
 func TestSetRestorePolicyRefusals(t *testing.T) {
-	r := offloading.Restore{Policy: "restore", RecomputeTokensPerSec: 1}
-	if err := xferEngine(t, "").SetRestorePolicy(r); err == nil {
+	if err := xferEngine(t, "").SetRestorePolicy("restore", 1, 0, 0); err == nil {
 		t.Error("installed on an engine with no kv_offload")
 	}
-	if err := mustEngine(t, cpuTier).SetRestorePolicy(r); err == nil {
+	if err := mustEngine(t, cpuTier).SetRestorePolicy("restore", 1, 0, 0); err == nil {
 		t.Error("installed on an engine whose pricer prices no load")
+	}
+	if err := xferEngine(t, cpuTier).SetRestorePolicy("lru", 1, 0, 0); err == nil {
+		t.Error("an unknown policy was installed")
+	}
+	if err := xferEngine(t, cpuTier).SetRestorePolicy("io_aware", 1, 2, 0); err == nil {
+		t.Error("p95_seconds without request_rate was installed")
 	}
 }

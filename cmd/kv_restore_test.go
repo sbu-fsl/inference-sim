@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/inference-sim/inference-sim/engines/vllm/core/connector/offloading"
 )
 
 func TestLoadKVRestoreConfig(t *testing.T) {
@@ -32,11 +30,9 @@ func TestLoadKVRestoreConfig(t *testing.T) {
 		t.Errorf("gpu_eta not applied: Y = %v", r.RecomputeTokensPerSec)
 	}
 	for name, body := range map[string]string{
-		"unknown key":      "policy: restore\npeak_tflops: 1\nactive_params_b: 1\nwarp: 9\n",
-		"unknown policy":   "policy: lru\npeak_tflops: 1\nactive_params_b: 1\n",
-		"no peak":          "policy: restore\nactive_params_b: 1\n",
-		"eta above 1":      "policy: restore\npeak_tflops: 1\nactive_params_b: 1\ngpu_eta: 2\n",
-		"p95 without rate": "policy: io_aware\npeak_tflops: 1\nactive_params_b: 1\np95_seconds: 2\n",
+		"unknown key": "policy: restore\npeak_tflops: 1\nactive_params_b: 1\nwarp: 9\n",
+		"no peak":     "policy: restore\nactive_params_b: 1\n",
+		"eta above 1": "policy: restore\npeak_tflops: 1\nactive_params_b: 1\ngpu_eta: 2\n",
 	} {
 		if _, err := loadKVRestore(write(body), 1); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -59,7 +55,7 @@ func TestApplyKVRestoreRefusesAnEngineWithoutIt(t *testing.T) {
 	}
 }
 
-func loadKVRestoreFor(t *testing.T) (offloading.Restore, error) {
+func loadKVRestoreFor(t *testing.T) (kvRestore, error) {
 	p := filepath.Join(t.TempDir(), "r.yaml")
 	if err := os.WriteFile(p, []byte("policy: recompute\npeak_tflops: 1\nactive_params_b: 1\n"), 0o644); err != nil {
 		t.Fatal(err)

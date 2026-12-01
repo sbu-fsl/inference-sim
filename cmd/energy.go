@@ -66,7 +66,7 @@ type energyInstance struct {
 	BusyS         float64 `json:"busy_s"`
 	PrefillTokens int64   `json:"prefill_tokens"`
 	DecodeTokens  int64   `json:"decode_tokens"`
-	// IOBytes and IOJ are the KV-offload bytes moved between host and GPU and their energy,
+	// IOBytes and IOJ are the KV-offload bytes the priced tiers' transfers moved and their energy,
 	// present only with an io: block.
 	IOBytes int64   `json:"io_bytes,omitempty"`
 	IOJ     float64 `json:"io_j,omitempty"`

@@ -43,9 +43,9 @@ type EnergyConfig struct {
 	// NeedsBreakdown makes the meter refuse an engine that exposes no StepBreakdown, for a
 	// model (resource_share) that reads per-resource busy time.
 	NeedsBreakdown bool
-	// IOJPerByte prices the KV bytes the engine's offload-tier transfers move (CPU<->GPU loads
-	// and stores, and secondary-tier cascades and promotions), in J/byte, at the bytes the cost
-	// model prices each transfer's time on (kernel.TransferDemand.Bytes); 0 is off.
+	// IOJPerByte prices the KV bytes the CPU tier's loads and stores move between host and GPU,
+	// in J/byte, at the bytes the cost model prices each transfer's time on
+	// (kernel.TransferDemand.Bytes); 0 is off.
 	IOJPerByte float64
 	// SecondaryJPerByte is the same for the transfers of a secondary tier (an fs, obj or p2p
 	// tier's cascades and promotions), whose device is not the host's DRAM; 0 is off.
