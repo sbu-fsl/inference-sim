@@ -290,6 +290,7 @@ type Scheduler struct {
 	jobCounter int
 	jobs       map[int]*jobStatus
 	pendingOf  map[int]map[int]bool // _block_id_to_pending_jobs
+	restore    *Restore             // the restore-versus-recompute policy (restore.go); nil is vLLM's
 }
 
 // New builds the connector's scheduler side.
@@ -528,6 +529,9 @@ func (s *Scheduler) MatchedTokensOrDefer(r *sched.Request, local int) (int, bool
 	n, deferred := s.lookupComplete(st)
 	if deferred {
 		return 0, false, true
+	}
+	if s.restore != nil && n > 0 {
+		n = s.capLoad(local, n, max(0, st.req.NumTokens()-local-n))
 	}
 	return n, n > 0, false
 }
