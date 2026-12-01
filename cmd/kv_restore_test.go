@@ -66,3 +66,12 @@ func loadKVRestoreFor(t *testing.T) (offloading.Restore, error) {
 	}
 	return loadKVRestore(p, 1)
 }
+
+// The shipped examples load.
+func TestKVRestoreExamples(t *testing.T) {
+	for _, p := range []string{"restore", "recompute", "io_aware"} {
+		if _, err := loadKVRestore(filepath.Join("..", "examples", "kv-restore", "h100-"+p+".yaml"), 1); err != nil {
+			t.Errorf("%s: %v", p, err)
+		}
+	}
+}

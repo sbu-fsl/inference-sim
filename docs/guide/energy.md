@@ -33,6 +33,32 @@ Common keys: `idle_w` (per-GPU idle power), `pue` (default 1), and `carbon_g_per
 held-out accuracy against ML.ENERGY measurements are in `experiments/energy/findings.md`.
 `experiments/energy/README.md` shows how to reproduce them.
 
+## KV-offload I/O energy and restore policies
+
+An `io:` block prices the KV bytes the engine's offload transfers move, at the bytes the cost model
+prices each transfer's time on: `host_gpu_j_per_gb` for the CPU tier's loads and stores (PCIe +
+DRAM), `secondary_j_per_gb` for a secondary tier's (fs, obj, p2p) cascades and promotions:
+
+```yaml
+io: {host_gpu_j_per_gb: 0.3, secondary_j_per_gb: 2.0}   # examples/energy/h100-utilization-io.yaml; calibrate
+```
+
+The report then adds `io_bytes`/`io_j` per instance and `io_j`, `total_j` (GPU + I/O) and
+`total_j_per_output_token` to the cluster; the GPU-only fields are unchanged. Without the block
+none of them appear, so the report is byte-identical.
+
+`--kv-restore-config` (run and replay) chooses how CPU-tier hits are served, after the HotStorage '26
+policies (sbu-fsl/KVC-TierSim): `restore` loads every hit (vLLM's behaviour, the default),
+`recompute` loads none and prefills them, and `io_aware` recomputes the `k` hit tokens that make the
+load and the recompute finish together, `k = N·Y/(X+Y) − M`, with HS's best-effort fallback when
+`p95_seconds` and `request_rate` are set. X is the engine's own CPU-load price; Y is HS's
+`peak_tflops · GPUs · gpu_eta / (2 · active_params_b)`. Files: `examples/kv-restore/`. It needs the
+scenario's `offload` block. The policy decides at the CPU→GPU load, where vLLM's connector reports
+its matched tokens (`get_num_new_matched_tokens`): a hit on a secondary tier is promoted to the CPU
+tier first, as vLLM does, so its disk read is spent whatever the policy then chooses. Comparing
+`total_j` across the three policies on one trace gives each policy's energy footprint: recompute
+spends GPU step energy, restore spends I/O energy and the GPU's idle wait.
+
 ## Adding a power model
 
 1. In `sim/energy/energy.go`, define a type with `StepPower(sim.StepSample) float64`. A
@@ -48,6 +74,7 @@ held-out accuracy against ML.ENERGY measurements are in `experiments/energy/find
   excluded; facility overhead enters only through `pue`.
 - Not yet supported, and refused: data-parallel groups (dp > 1), P/D disaggregated
   deployments and pipeline parallelism (pp > 1).
-- Asynchronous KV offload transfers run outside steps, so their time is charged at idle power.
+- Asynchronous KV offload transfers run outside steps, so their time is charged at idle power; their
+  bytes are priced only with an `io:` block, at one J/GB per class (CPU tier, secondary tier).
 - There are no DVFS, power-cap or thermal effects.
 - Accuracy is bounded by the latency kernel's own step-time error, since energy = power × time.

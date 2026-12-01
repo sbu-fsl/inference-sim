@@ -55,7 +55,8 @@ func energySimConfig(tp int) *sim.EnergyConfig {
 	}
 	energyFileConfig = c
 	return &sim.EnergyConfig{Model: model, IdleW: c.IdleW, GPUs: tp, Trace: energyTracePath != "",
-		NeedsBreakdown: c.Model == "resource_share"}
+		NeedsBreakdown: c.Model == "resource_share", IOJPerByte: c.IOJPerByte(),
+		SecondaryJPerByte: c.SecondaryJPerByte()}
 }
 
 type energyInstance struct {
@@ -65,6 +66,10 @@ type energyInstance struct {
 	BusyS         float64 `json:"busy_s"`
 	PrefillTokens int64   `json:"prefill_tokens"`
 	DecodeTokens  int64   `json:"decode_tokens"`
+	// IOBytes and IOJ are the KV-offload bytes moved between host and GPU and their energy,
+	// present only with an io: block.
+	IOBytes int64   `json:"io_bytes,omitempty"`
+	IOJ     float64 `json:"io_j,omitempty"`
 }
 
 type energyCluster struct {
@@ -78,6 +83,10 @@ type energyCluster struct {
 	GPUWh           float64 `json:"gpu_wh"`
 	FacilityWh      float64 `json:"facility_wh"`
 	GCO2            float64 `json:"g_co2"`
+	// With an io: block: KV I/O energy, GPU plus I/O, and that total per output token.
+	IOJ                  float64 `json:"io_j,omitempty"`
+	TotalJ               float64 `json:"total_j,omitempty"`
+	TotalJPerOutputToken float64 `json:"total_j_per_output_token,omitempty"`
 }
 
 type energyReport struct {
@@ -116,7 +125,8 @@ func writeEnergyOutputs(cs *cluster.ClusterSimulator, agg *sim.Metrics) {
 		busyUsGPU += float64(m.BusyUs() * int64(m.GPUs()))
 		r.Instances = append(r.Instances, energyInstance{ID: string(inst.ID()), BusyJ: m.BusyJ(),
 			IdleJ: m.IdleJ(end), BusyS: float64(m.BusyUs()) / 1e6,
-			PrefillTokens: m.PrefillTokens(), DecodeTokens: m.DecodeTokens()})
+			PrefillTokens: m.PrefillTokens(), DecodeTokens: m.DecodeTokens(), IOBytes: m.IOBytes(), IOJ: m.IOJ()})
+		r.Cluster.IOJ += m.IOJ()
 		r.Cluster.BusyJ += m.BusyJ()
 		r.Cluster.IdleJ += m.IdleJ(end)
 	}
@@ -133,6 +143,12 @@ func writeEnergyOutputs(cs *cluster.ClusterSimulator, agg *sim.Metrics) {
 	}
 	if agg.CompletedRequests > 0 {
 		c.JPerRequest = c.GPUJ / float64(agg.CompletedRequests)
+	}
+	if energyFileConfig.IO != nil {
+		c.TotalJ = c.GPUJ + c.IOJ
+		if agg.TotalOutputTokens > 0 {
+			c.TotalJPerOutputToken = c.TotalJ / float64(agg.TotalOutputTokens)
+		}
 	}
 	c.GPUWh = c.GPUJ / 3600
 	c.FacilityWh = c.GPUWh * r.PUE

@@ -98,3 +98,32 @@ func TestEnergyMeter_PanicsOnBadPower(t *testing.T) {
 	}()
 	em.Record(engine.Batch{}, 0, 1)
 }
+
+// KV I/O energy is the transfers' bytes times the J/byte; off (0) it counts nothing.
+func TestEnergyMeter_IOEnergy(t *testing.T) {
+	em, err := NewEnergyMeter(&EnergyConfig{Model: constPower(1), GPUs: 2, IOJPerByte: 5e-9, SecondaryJPerByte: 2e-8}, plainEngine{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	em.RecordTransfer("cpu", 40960)
+	em.RecordTransfer("cpu", 20480)
+	em.RecordTransfer("0:fs", 10000) // a secondary tier, at its own price
+	if em.IOBytes() != 71440 {
+		t.Errorf("IOBytes = %d, want 71440", em.IOBytes())
+	}
+	if want := 61440*5e-9 + 10000*2e-8; math.Abs(em.IOJ()-want) > 1e-15 {
+		t.Errorf("IOJ = %v, want %v", em.IOJ(), want)
+	}
+	off, err := NewEnergyMeter(&EnergyConfig{Model: constPower(1), GPUs: 1}, plainEngine{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	off.RecordTransfer("cpu", 40960)
+	off.RecordTransfer("0:fs", 40960)
+	if off.IOJ() != 0 || off.IOBytes() != 0 {
+		t.Errorf("unpriced I/O counted: %d B, %v J", off.IOBytes(), off.IOJ())
+	}
+	if _, err := NewEnergyMeter(&EnergyConfig{Model: constPower(1), GPUs: 1, IOJPerByte: -1}, plainEngine{}); err == nil {
+		t.Error("negative J/byte accepted")
+	}
+}

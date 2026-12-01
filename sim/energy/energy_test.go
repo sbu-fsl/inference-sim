@@ -71,7 +71,7 @@ func write(t *testing.T, body string) string {
 
 // The shipped example configs load, and the utilization model divides FLOPs by TP.
 func TestLoad_Examples(t *testing.T) {
-	for _, f := range []string{"h100-resource-share.yaml", "h100-utilization.yaml", "h100-tdp.yaml"} {
+	for _, f := range []string{"h100-resource-share.yaml", "h100-utilization.yaml", "h100-tdp.yaml", "h100-utilization-io.yaml"} {
 		m, c, err := Load(filepath.Join("..", "..", "examples", "energy", f), 4)
 		if err != nil || m == nil || c.PUE != 1 {
 			t.Fatalf("%s: %v", f, err)
@@ -112,5 +112,30 @@ func TestLoad_Rejects(t *testing.T) {
 		} else if !strings.Contains(err.Error(), "energy config") {
 			t.Errorf("%s: error %q does not name the file", name, err)
 		}
+	}
+}
+
+func TestLoad_IOBlock(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "e.yaml")
+	write := func(s string) {
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("model: tdp\ntdp: {watts: 700}\nio: {host_gpu_j_per_gb: 6, secondary_j_per_gb: 9}\n")
+	_, c, err := Load(p, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.IOJPerByte() != 6e-9 || c.SecondaryJPerByte() != 9e-9 {
+		t.Errorf("IOJPerByte = %v, SecondaryJPerByte = %v; want 6e-9, 9e-9", c.IOJPerByte(), c.SecondaryJPerByte())
+	}
+	write("model: tdp\ntdp: {watts: 700}\n")
+	if _, c, _ := Load(p, 1); c.IOJPerByte() != 0 {
+		t.Errorf("no io block: IOJPerByte = %v, want 0", c.IOJPerByte())
+	}
+	write("model: tdp\ntdp: {watts: 700}\nio: {host_gpu_j_per_gb: -1}\n")
+	if _, _, err := Load(p, 1); err == nil {
+		t.Error("negative host_gpu_j_per_gb accepted")
 	}
 }

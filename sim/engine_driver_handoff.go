@@ -244,6 +244,9 @@ func (d *EngineDriver) noteHandoffs(hs []engine.Handoff) {
 // (vllm/v1/worker/gpu/kv_connector.py:81, 131-138; offloading/worker.py:218-236). Loads therefore never overlap each other, nor stores each other, but a load and a
 // store do.
 func (d *EngineDriver) startTierTransfer(t engine.Transfer, demand kernel.TransferDemand, after int64) {
+	if d.energy != nil {
+		d.energy.RecordTransfer(t.Tier, demand.Bytes)
+	}
 	if d.OnTierPriced != nil {
 		d.queueTierTransfer(t, demand, after)
 		return

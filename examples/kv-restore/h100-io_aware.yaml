@@ -1,0 +1,6 @@
+# HotStorage '26 restore-versus-recompute policy (sbu-fsl/KVC-TierSim). Recompute rate = HS gpu_compute_band:
+# peak_tflops (H100 BF16 dense, catalog) x GPUs x gpu_eta / (2 x active_params_b). Llama-3.1-8B.
+policy: io_aware
+peak_tflops: 989.5
+active_params_b: 8.0
+gpu_eta: 0.5
