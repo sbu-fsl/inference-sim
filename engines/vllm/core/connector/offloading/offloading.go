@@ -176,6 +176,8 @@ type reqState struct {
 	// maxLoad and maxOffload are the request's max_load_tokens and max_offload_tokens
 	// (kv_transfer_params, scheduler.py:383-410@4ba787ec); -1 is unstated.
 	maxLoad, maxOffload int
+	// policyLoad is the restore policy's bound on this lookup's load (restore.go), -1 none.
+	policyLoad int
 	// loadRanges are load_key_ranges: each loaded key with the token range it covers.
 	loadRanges []loadRange
 }
@@ -526,6 +528,12 @@ func (s *Scheduler) MatchedTokensOrDefer(r *sched.Request, local int) (int, bool
 	}
 	s.updateKeys(st)
 	st.localHit = local
+	st.policyLoad = -1
+	if s.restore != nil {
+		// Bounded before the lookup, so a chunk past the bound is never looked up, and so never
+		// promoted from a secondary tier (Manager.Lookup starts a promotion on a tier hit).
+		st.policyLoad = s.restore.loadBound(max(0, st.req.NumTokens()-local))
+	}
 	n, deferred := s.lookupComplete(st)
 	if deferred {
 		return 0, false, true
@@ -598,8 +606,9 @@ func (s *Scheduler) windowLookup(keys []Key, window, initial int, a *Access) (in
 func (s *Scheduler) lookupComplete(st *reqState) (int, bool) {
 	local := st.localHit
 	maxHit := st.req.NumTokens()
-	if st.maxLoad >= 0 {
-		maxHit = min(maxHit, local+st.maxLoad)
+	limit := st.loadLimit()
+	if limit >= 0 {
+		maxHit = min(maxHit, local+limit)
 	}
 	if len(s.swa) > 0 {
 		maxHit--
@@ -619,7 +628,7 @@ func (s *Scheduler) lookupComplete(st *reqState) (int, bool) {
 			keys := st.groups[gi].keys
 			unverified := g.eagle && !eagleVerified[gi]
 			maxHit = min(maxHit, len(keys)*g.tokensPerChunk)
-			if st.maxLoad >= 0 {
+			if limit >= 0 {
 				maxHit -= maxHit % g.tokensPerChunk
 			}
 			if maxHit-local < g.tokensPerChunk {

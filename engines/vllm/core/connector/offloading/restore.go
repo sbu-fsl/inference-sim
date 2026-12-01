@@ -117,6 +117,37 @@ func (h hitCtx) bestEffort() float64 {
 	return best
 }
 
+// loadBound is the most the policy loads of the remaining tokens past the local hit, known before
+// the lookup: -1 (unbounded) for restore, 0 for recompute, and for io_aware the balanced load
+// N'·X/(X+Y), since hit − k = (hit + miss)·X/(X+Y) does not depend on how the remaining tokens
+// split into hits and misses. A free load (X infinite) is unbounded.
+func (r Restore) loadBound(remaining int) int {
+	switch r.Policy {
+	case "restore":
+		return -1
+	case "recompute":
+		return 0
+	}
+	t := r.LoadSeconds(remaining)
+	if remaining <= 0 || t <= 0 {
+		return -1
+	}
+	x := float64(remaining) / t
+	return int(math.Floor(float64(remaining) * x / (x + r.RecomputeTokensPerSec)))
+}
+
+// loadLimit is the lookup's bound on the tokens it loads: the request's max_load_tokens and the
+// policy's, the tighter one; -1 when neither bounds it.
+func (st *reqState) loadLimit() int {
+	switch {
+	case st.policyLoad < 0:
+		return st.maxLoad
+	case st.maxLoad < 0:
+		return st.policyLoad
+	}
+	return min(st.maxLoad, st.policyLoad)
+}
+
 // SetRestore installs a restore-versus-recompute policy; nil removes it (vLLM's behaviour, load
 // every hit). Refused beside a sliding-window group, whose window lookup (windowLookup) loads a
 // suffix the cap does not model.

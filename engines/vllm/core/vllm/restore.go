@@ -6,6 +6,8 @@ import (
 	"errors"
 
 	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine/plan"
+	"github.com/inference-sim/inference-sim/substrate/contracts/units"
 
 	"github.com/inference-sim/inference-sim/engines/vllm/core/connector/offloading"
 )
@@ -26,11 +28,27 @@ func (e *Engine) SetRestorePolicy(policy string, recomputeTokensPerSec, p95Secon
 	if _, ok := e.pricer.(TransferPricer); !ok {
 		return errors.New("vllm: a restore policy needs the pricer to price CPU-tier loads")
 	}
-	bs := e.off.blockSize
-	r.LoadSeconds = func(tokens int) float64 {
-		d, _ := e.TransferTime(engine.Transfer{Kind: engine.TransferLoad, Tier: "cpu", Tokens: tokens,
-			Blocks: (tokens + bs - 1) / bs})
-		return float64(d) / 1e6
-	}
+	r.LoadSeconds = e.restoreLoadSeconds
 	return e.off.conn.SetRestore(&r)
+}
+
+// restoreLoadSeconds prices restoring tokens of a hit as the HS simulator prices a hit's restore:
+// the CPU-to-GPU load, plus, when the engine has a secondary tier, that tier's read of the same
+// chunks (HS's disk path, 1/(b/disk_bw + b/link_bw), its default placement of every hit on disk).
+// ponytail: the hit's residency is unknown before the lookup, so a CPU-resident hit is priced as
+// if it came from the first secondary tier; a per-chunk price needs the lookup's answers first.
+func (e *Engine) restoreLoadSeconds(tokens int) float64 {
+	bs := e.off.blockSize
+	blocks := (tokens + bs - 1) / bs
+	d, _ := e.TransferTime(engine.Transfer{Kind: engine.TransferLoad, Tier: "cpu", Tokens: tokens, Blocks: blocks})
+	if ts := e.off.tiers; ts != nil && len(ts.tiers) > 0 {
+		t0 := ts.tiers[0]
+		read, ok := tierTransferTime(e.pricer, engine.Transfer{Kind: engine.TransferLoad, Tier: t0.label, Tokens: tokens,
+			Blocks: blocks, Move: plan.Transfer{Tokens: units.Tokens(tokens), Tier: t0.device, Kind: plan.TransferFromTier}},
+			int64(blocks/ts.blocksPerChunk)*ts.chunkBytes)
+		if ok {
+			d += read
+		}
+	}
+	return float64(d) / 1e6
 }

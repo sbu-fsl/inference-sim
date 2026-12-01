@@ -119,3 +119,20 @@ func TestSetRestoreRefusals(t *testing.T) {
 		t.Error("a policy was installed beside a sliding-window group, whose window lookup it does not model")
 	}
 }
+
+// loadBound is the most a policy would load of the tokens past the local hit, known before the
+// lookup: restore unbounded (-1), recompute none, io_aware the balanced N'·X/(X+Y), which does
+// not depend on how many of them turn out to be hits.
+func TestRestoreLoadBound(t *testing.T) {
+	r := Restore{RecomputeTokensPerSec: 100, LoadSeconds: linear(300)}
+	for policy, want := range map[string]int{"restore": -1, "recompute": 0, "io_aware": 75} {
+		r.Policy = policy
+		if got := r.loadBound(100); got != want {
+			t.Errorf("%s: loadBound(100) = %d, want %d", policy, got, want)
+		}
+	}
+	free := Restore{Policy: "io_aware", RecomputeTokensPerSec: 100, LoadSeconds: func(int) float64 { return 0 }}
+	if got := free.loadBound(100); got != -1 {
+		t.Errorf("a free load: loadBound = %d, want unbounded (-1)", got)
+	}
+}
