@@ -43,14 +43,14 @@ DISKS = {
 }
 # (label, class, prefixes, sightings, req/s, DRAM GiB, disk, GPU KV tokens) -- KIRA's E32/E33/E1 cases.
 # GPU KV tokens: ibm1 95,696 (KIRA batch 1's reported budget), ibm2 4,096 blocks (KIRA's cap).
-CASES = [
-    ("agent_spill SATA", "agent", 22, 2, 1 / 64, 32, "ibm1_sata", 95696),
-    ("agent_spill NVMe", "agent", 22, 2, 1 / 64, 32, "ibm1_nvme", 95696),
-    ("agent_hot SATA", "agent", 4, 3, 1 / 64, 32, "ibm1_sata", 95696),
-    ("agent_hot NVMe", "agent", 4, 3, 1 / 64, 32, "ibm1_nvme", 95696),
-    ("chat SATA", "chat", 150, 2, 0.5, 4, "ibm2_sata", 65536),
-    ("chat NVMe", "chat", 150, 2, 0.5, 4, "ibm2_nvme", 65536),
-]
+# DRAM: 10 GiB, the smallest reasonable host budget, so the disk serves the hits; the agent cases also
+# run at KIRA's 32 GiB. (KIRA's chat 4 GiB is below that floor and is not run.)
+CASES = [(f"{name} {disk[5:].upper().replace('NVME', 'NVMe')} {gib}G", cls, pool, sight, rate, gib, disk, kv)
+         for name, cls, pool, sight, rate, dram, dev, kv in [
+             ("agent_spill", "agent", 22, 2, 1 / 64, (10, 32), "ibm1", 95696),
+             ("agent_hot", "agent", 4, 3, 1 / 64, (10, 32), "ibm1", 95696),
+             ("chat", "chat", 150, 2, 0.5, (10,), "ibm2", 65536)]
+         for gib in dram for disk in (f"{dev}_sata", f"{dev}_nvme")]
 ARMS = ["no-offload", "restore", "recompute", "io_aware"]
 H100 = {"peak_tflops": 989.5, "active_params_b": 4.02}  # catalog hardware/h100.yaml TFlopsPeak; Qwen3-4B
 # experiments/energy findings/blis-vllm-0.32/h100/gate.json: the utilization model's fitted constants. Its
@@ -217,9 +217,14 @@ def run_one(case, arm, seed, util, cat, reg):
     warm = [x for x in reqs if x["arrived_at"] >= warm0]
     assert all(x["fate"] == "completed" for x in reqs), f"{tag}: not every request completed"
     c, i = en["cluster"], en["instances"][0]
+    tiers = i.get("io_bytes_by_tier", {})
+    disk = [v for t, v in tiers.items() if t != "cpu"]
     return {"case": label, "arm": arm, "seed": seed, "gpu_j": c["gpu_j"], "io_j": c.get("io_j", 0.0),
             "total_j": c.get("total_j", c["gpu_j"]), "out_tokens_j": c.get("total_j_per_output_token", c["j_per_output_token"]),
-            "prefill_tokens": i["prefill_tokens"], "io_gb": i.get("io_bytes", 0) / 1e9, "sim_s": en["sim_seconds"],
+            "prefill_tokens": i["prefill_tokens"], "io_gb": i.get("io_bytes", 0) / 1e9,
+            "dram_load_gb": tiers.get("cpu", {}).get("load", 0) / 1e9,
+            "disk_read_gb": sum(v.get("load", 0) for v in disk) / 1e9,
+            "disk_write_gb": sum(v.get("store", 0) for v in disk) / 1e9, "sim_s": en["sim_seconds"],
             "warm_ttft_p50_s": statistics.median(x["ttft_ms"] for x in warm) / 1e3,
             "warm_ttft_mean_s": statistics.mean(x["ttft_ms"] for x in warm) / 1e3,
             "e2e_mean_s": statistics.mean(x["e2e_ms"] for x in reqs) / 1e3}
@@ -293,21 +298,23 @@ def main():
 
 
 def table(res):
-    keys = ["total_j", "gpu_j", "io_j", "out_tokens_j", "prefill_tokens", "io_gb", "warm_ttft_p50_s", "e2e_mean_s"]
-    lines = ["| case | arm | total J | GPU J | I/O J | J/output token | prefill tokens | KV I/O GB | warm TTFT p50 s | E2E mean s |",
-             "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|"]
+    keys = ["total_j", "gpu_j", "io_j", "out_tokens_j", "prefill_tokens", "dram_load_gb", "disk_read_gb",
+            "disk_write_gb", "warm_ttft_p50_s", "e2e_mean_s"]
+    lines = ["| case | arm | total J | GPU J | I/O J | J/output token | prefill tokens | DRAM→GPU GB | disk read GB | "
+             "disk write GB | warm TTFT p50 s | E2E mean s |", "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
     for c in CASES:
         for arm in ARMS:
             rs = [r for r in res if r["case"] == c[0] and r["arm"] == arm]
             mean = {k: statistics.mean(r[k] for r in rs) for k in keys}
             lines.append(f"| {c[0]} | {arm} | {mean['total_j']:.0f} | {mean['gpu_j']:.0f} | {mean['io_j']:.1f} | "
-                         f"{mean['out_tokens_j']:.3f} | {mean['prefill_tokens']:.0f} | {mean['io_gb']:.1f} | "
+                         f"{mean['out_tokens_j']:.3f} | {mean['prefill_tokens']:.0f} | {mean['dram_load_gb']:.1f} | "
+                         f"{mean['disk_read_gb']:.1f} | {mean['disk_write_gb']:.1f} | "
                          f"{mean['warm_ttft_p50_s']:.2f} | {mean['e2e_mean_s']:.2f} |")
     (HERE / "results.md").write_text(RESULTS_HEADER + "\n".join(lines) + "\n")
     print("\n".join(lines))
 
 
-RESULTS_HEADER = '# KV restore policies on KIRA\'s workloads: energy and latency\n\n`python3 experiments/kv-restore-kira/run.py` (30 Nov 2026, branch kv-restore-policies). Mean over 5 seeds per cell;\nevery request completed in every run. KIRA\'s workloads, DRAM budgets, disks, engine settings and GPU KV budget\n(agent 95,648 KV tokens vs KIRA\'s 95,696; chat 65,504 vs 65,536) and model (Qwen3-4B-Instruct-2507). **GPU: H100,\nnot KIRA\'s A5000/Quadro** (see run.py), so absolute values are not KIRA\'s. Energy: the utilization model with the\nfitted H100 constants of experiments/energy (held-out power MAPE 13.2%). I/O J/GB are placeholders (run.py).\n\n- **no-offload**: no connector (KIRA\'s "recompute" arm). **restore**: vLLM\'s connector (KIRA\'s "stock" arm).\n- **recompute** / **io_aware**: the connector with `--kv-restore-config` (the HotStorage \'26 policies).\n\n'
+RESULTS_HEADER = '# KV restore policies on KIRA\'s workloads: energy and latency\n\n`python3 experiments/kv-restore-kira/run.py` (3 Dec 2026, branch kv-restore-policies). Mean over 5 seeds per cell;\nevery request completed in every run. KIRA\'s workloads, disks, engine settings and GPU KV budget (agent 95,648 KV\ntokens vs KIRA\'s 95,696; chat 65,504 vs 65,536) and model (Qwen3-4B-Instruct-2507). **GPU: H100, not KIRA\'s\nA5000/Quadro** (see run.py), so absolute values are not KIRA\'s. Energy: the utilization model with the fitted H100\nconstants of experiments/energy (held-out power MAPE 13.2%). I/O J/GB are placeholders (run.py).\n\n**Storage tier.** Every offload arm runs CPU DRAM plus KIRA\'s disk (case name: SATA or NVMe) as a second tier. DRAM\nis 10 GiB, the smallest reasonable host budget, so the disk serves the hits; the agent cases also run at KIRA\'s\n32 GiB. **DRAM→GPU GB** is the KV loaded into the GPU (every hit passes through DRAM); **disk read GB** is the KV\nread from disk into DRAM to serve those hits; **disk write GB** is the KV written to disk.\n\n- **no-offload**: no connector (KIRA\'s "recompute" arm). **restore**: vLLM\'s connector (KIRA\'s "stock" arm).\n- **recompute** / **io_aware**: the connector with `--kv-restore-config` (the HotStorage \'26 policies).\n\n'
 
 
 if __name__ == "__main__":

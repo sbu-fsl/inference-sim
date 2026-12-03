@@ -245,7 +245,7 @@ func (d *EngineDriver) noteHandoffs(hs []engine.Handoff) {
 // store do.
 func (d *EngineDriver) startTierTransfer(t engine.Transfer, demand kernel.TransferDemand, after int64) {
 	if d.energy != nil {
-		d.energy.RecordTransfer(t.Tier, demand.Bytes)
+		d.energy.RecordTransfer(t.Tier, t.Kind, demand.Bytes)
 	}
 	if d.OnTierPriced != nil {
 		d.queueTierTransfer(t, demand, after)

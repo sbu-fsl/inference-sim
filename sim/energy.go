@@ -79,6 +79,7 @@ type EnergyMeter struct {
 	trace     []EnergyStep
 	ioBytes   int64
 	ioJ       float64
+	ioByTier  map[string]map[engine.TransferKind]int64
 }
 
 // NewEnergyMeter builds a meter for eng, or returns nil for a nil cfg. Errors are returned, not
@@ -136,9 +137,17 @@ func (e *EnergyMeter) Record(b engine.Batch, startUs, durUs int64) {
 	e.decode += int64(s.DecodeTokens)
 }
 
-// RecordTransfer charges an offload-tier transfer of bytes when its tier's I/O energy is on: the
-// CPU tier's ("cpu") at IOJPerByte, any other tier's at SecondaryJPerByte.
-func (e *EnergyMeter) RecordTransfer(tier string, bytes int64) {
+// RecordTransfer counts an offload-tier transfer's bytes by tier and direction, and charges them
+// when the tier's I/O energy is on: the CPU tier's ("cpu") at IOJPerByte, any other tier's at
+// SecondaryJPerByte.
+func (e *EnergyMeter) RecordTransfer(tier string, kind engine.TransferKind, bytes int64) {
+	if e.ioByTier == nil {
+		e.ioByTier = map[string]map[engine.TransferKind]int64{}
+	}
+	if e.ioByTier[tier] == nil {
+		e.ioByTier[tier] = map[engine.TransferKind]int64{}
+	}
+	e.ioByTier[tier][kind] += bytes
 	price := e.cfg.SecondaryJPerByte
 	if tier == "cpu" {
 		price = e.cfg.IOJPerByte
@@ -151,6 +160,10 @@ func (e *EnergyMeter) RecordTransfer(tier string, bytes int64) {
 
 // IOBytes is the KV bytes the instance's offload-tier transfers moved; 0 when I/O energy is off.
 func (e *EnergyMeter) IOBytes() int64 { return e.ioBytes }
+
+// IOByTier is every tier transfer's bytes by tier label and direction, priced or not. The
+// returned map is the meter's own; callers must not modify it.
+func (e *EnergyMeter) IOByTier() map[string]map[engine.TransferKind]int64 { return e.ioByTier }
 
 // IOJ is the energy (J) of those bytes.
 func (e *EnergyMeter) IOJ() float64 { return e.ioJ }

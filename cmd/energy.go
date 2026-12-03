@@ -12,6 +12,7 @@ import (
 	"github.com/inference-sim/inference-sim/sim"
 	"github.com/inference-sim/inference-sim/sim/cluster"
 	"github.com/inference-sim/inference-sim/sim/energy"
+	"github.com/inference-sim/inference-sim/substrate/contracts/engine"
 )
 
 // Energy CLI flags, shared by run and replay. Off unless --energy-config is given; the report
@@ -70,6 +71,8 @@ type energyInstance struct {
 	// present only with an io: block.
 	IOBytes int64   `json:"io_bytes,omitempty"`
 	IOJ     float64 `json:"io_j,omitempty"`
+	// IOByTier is the offload-tier transfers' bytes by tier label and direction (load, store).
+	IOByTier map[string]map[engine.TransferKind]int64 `json:"io_bytes_by_tier,omitempty"`
 }
 
 type energyCluster struct {
@@ -125,7 +128,7 @@ func writeEnergyOutputs(cs *cluster.ClusterSimulator, agg *sim.Metrics) {
 		busyUsGPU += float64(m.BusyUs() * int64(m.GPUs()))
 		r.Instances = append(r.Instances, energyInstance{ID: string(inst.ID()), BusyJ: m.BusyJ(),
 			IdleJ: m.IdleJ(end), BusyS: float64(m.BusyUs()) / 1e6,
-			PrefillTokens: m.PrefillTokens(), DecodeTokens: m.DecodeTokens(), IOBytes: m.IOBytes(), IOJ: m.IOJ()})
+			PrefillTokens: m.PrefillTokens(), DecodeTokens: m.DecodeTokens(), IOBytes: m.IOBytes(), IOJ: m.IOJ(), IOByTier: m.IOByTier()})
 		r.Cluster.IOJ += m.IOJ()
 		r.Cluster.BusyJ += m.BusyJ()
 		r.Cluster.IdleJ += m.IdleJ(end)
