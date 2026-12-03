@@ -355,9 +355,18 @@ func (o *offload) transfersOf(peersOnly bool) []engine.Transfer {
 				continue
 			}
 			ts.started[key] = true
+			// A store moves only the chunks not already in the tier; one that moves none ends here,
+			// as the tier's thread skips every file at once.
+			// ponytail: presence is read when the job is reported, not when it runs, so a file an
+			// earlier queued store writes meanwhile is still priced; that only errs high.
+			chunks := j.Chunks - j.Present
+			if chunks == 0 {
+				b.host.Run(j.ID)
+				continue
+			}
 			id := o.newID()
 			ts.inFlight[id] = key
-			blocks := j.Chunks * ts.blocksPerChunk
+			blocks := chunks * ts.blocksPerChunk
 			kind, move := engine.TransferStore, plan.TransferToTier
 			if !j.Store {
 				kind, move = engine.TransferLoad, plan.TransferFromTier

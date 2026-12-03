@@ -331,3 +331,45 @@ func TestAnFSTierItCannotRunIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// An fs store writes only the block files not already on disk (_store_block skips an existing
+// file, tiering/fs/io.py:98-100), so its transfer moves only those: r recomputes a prompt whose
+// six chunks w already wrote to the shared files, and its store to the fs tier moves nothing.
+func TestFSStoreMovesOnlyMissingFiles(t *testing.T) {
+	files := sharedFiles{}
+	w := mustEngine(t, fsTier)
+	w.ShareTierStorage(files.storage)
+	a := req("a", 96, 2)
+	if err := w.Add(a, 0); err != nil {
+		t.Fatal(err)
+	}
+	runOne(t, w, 5)
+	r := xferEngine(t, fsTier)
+	r.ShareTierStorage(files.storage)
+	if err := r.SetRestorePolicy("recompute", 1e6, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	b := req("b", 0, 2)
+	b.Prompt = append(append([]int32(nil), a.Prompt...), 7, 8, 9, 10)
+	if err := r.Add(b, 0); err != nil {
+		t.Fatal(err)
+	}
+	started, _ := runTiers(t, r, nil)
+	var cpu, fs int
+	for _, tr := range started {
+		if tr.Kind == engine.TransferStore && tr.Tier == "cpu" {
+			cpu += tr.Tokens
+		}
+		if tr.Kind == engine.TransferStore && tr.Tier == "1:fs" {
+			fs += tr.Tokens
+		}
+	}
+	if cpu != 96 || fs != 0 {
+		t.Fatalf("stored %d tokens to the CPU tier and %d to fs; want 96 and 0 (every fs file exists)", cpu, fs)
+	}
+	for _, tb := range r.off.tiers.tiers {
+		if ids, _ := tb.fs.Queued(); len(ids) > 0 {
+			t.Fatalf("fs jobs %v still queued: a skipped store must end, or its CPU chunks stay pinned", ids)
+		}
+	}
+}
