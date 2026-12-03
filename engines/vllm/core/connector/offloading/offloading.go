@@ -178,6 +178,9 @@ type reqState struct {
 	maxLoad, maxOffload int
 	// policyLoad is the restore policy's bound on this lookup's load (restore.go), -1 none.
 	policyLoad int
+	// cpuRun is the restore policy's count of the request's tokens past its local hit leading off in
+	// the CPU tier, taken before the lookup (cpuResident).
+	cpuRun int
 	// loadRanges are load_key_ranges: each loaded key with the token range it covers.
 	loadRanges []loadRange
 }
@@ -532,14 +535,15 @@ func (s *Scheduler) MatchedTokensOrDefer(r *sched.Request, local int) (int, bool
 	if s.restore != nil {
 		// Bounded before the lookup, so a chunk past the bound is never looked up, and so never
 		// promoted from a secondary tier (Manager.Lookup starts a promotion on a tier hit).
-		st.policyLoad = s.restore.loadBound(max(0, st.req.NumTokens()-local))
+		st.cpuRun = s.cpuResident(st)
+		st.policyLoad = s.restore.loadBound(max(0, st.req.NumTokens()-local), st.cpuRun)
 	}
 	n, deferred := s.lookupComplete(st)
 	if deferred {
 		return 0, false, true
 	}
 	if s.restore != nil && n > 0 {
-		n = s.capLoad(local, n, max(0, st.req.NumTokens()-local-n))
+		n = s.capLoad(local, n, max(0, st.req.NumTokens()-local-n), st.cpuRun)
 	}
 	return n, n > 0, false
 }
