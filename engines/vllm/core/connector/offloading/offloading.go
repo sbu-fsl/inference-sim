@@ -301,6 +301,14 @@ type Scheduler struct {
 	restore    *Restore             // the restore-versus-recompute policy (restore.go); nil is vLLM's
 }
 
+// EvictionPolicy is the eviction policy the CPU tier's cache runs: lru or fifo.
+func (s *Scheduler) EvictionPolicy() string {
+	if s.cpu.lru.fifo {
+		return "fifo"
+	}
+	return "lru"
+}
+
 // New builds the connector's scheduler side.
 func New(cfg Config) (*Scheduler, error) {
 	if len(cfg.Groups) == 0 {

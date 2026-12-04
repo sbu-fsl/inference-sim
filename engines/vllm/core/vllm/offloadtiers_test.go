@@ -373,3 +373,13 @@ func TestFSStoreMovesOnlyMissingFiles(t *testing.T) {
 		}
 	}
 }
+
+// The scenario's eviction_policy reaches the CPU tier's cache, not just the config check.
+func TestEvictionPolicyReachesCPUTier(t *testing.T) {
+	for _, p := range []string{"lru", "fifo"} {
+		e := xferEngine(t, strings.Replace(fsTier, "spec: TieringOffloadingSpec,", "spec: TieringOffloadingSpec, eviction_policy: "+p+",", 1))
+		if got := e.off.conn.EvictionPolicy(); got != p {
+			t.Errorf("eviction_policy %s: the CPU tier runs %s", p, got)
+		}
+	}
+}

@@ -219,7 +219,8 @@ func offloadNotVisible(at string, k offloadKeys) error {
 	}
 	// Both registered specs read eviction_policy and cache_policy_module_path (cpu/spec.py:134-137,
 	// tiering/spec.py:365@5df63a72); the path is read only for a name the registry does not hold.
-	if policy := defaultOr(k.policy, "lru"); !slices.Contains(registeredPolicies, policy) {
+	// fifo is not a vLLM policy: BLIS models it as the out-of-tree policy a plugin would register.
+	if policy := defaultOr(k.policy, "lru"); policy != "fifo" && !slices.Contains(registeredPolicies, policy) {
 		loads := release + " registers no such eviction policy, so only one a plugin registered could run"
 		if k.policyModulePath != "" {
 			loads = fmt.Sprintf("vLLM imports policy %q from cache_policy_module_path %q", policy, k.policyModulePath)
