@@ -102,12 +102,13 @@ def build_overlays(py):
     return cat, reg
 
 
-def scenario(cls, util, gib, disk):
-    name = f"kira-{cls}-u{util:.4f}-{gib}g-{disk or 'none'}"
+def scenario(cls, util, gib, disk, evict="lru", dtype="auto"):
+    name = f"kira-{cls}-u{util:.4f}-{gib}g-{disk or 'none'}" + (f"-{evict}" if evict != "lru" else "") + \
+        (f"-{dtype}" if dtype != "auto" else "")
     mml = {"agent": 66112, "chat": 8192}.get(cls, 262144)  # KIRA's max-model-len (+256 for the warm round's carried output); else Qwen3-4B's context
     off = ""
     if gib:
-        off = (f"offload:\n  connector: OffloadingConnector\n  spec: TieringOffloadingSpec\n  eviction_policy: lru\n"
+        off = (f"offload:\n  connector: OffloadingConnector\n  spec: TieringOffloadingSpec\n  eviction_policy: {evict}\n"
                f"  tiers:\n    - {{tier: cpu_dram, bytes: {gib * GIB}}}\n"
                f"    - {{tier: {disk}, bytes: {DISK_BYTES[disk]}}}\n")
     p = WORK / "scenarios" / f"{name}.yaml"
@@ -130,7 +131,7 @@ pools:
     nodes: 1
     parallel: {{tp: 1, pp: 1, dp: 1, enable_expert_parallel: false}}
     engine:
-      kv_cache_dtype: auto
+      kv_cache_dtype: {dtype}
       block_size: 16
       max_num_batched_tokens: 2048
       max_num_seqs: 256

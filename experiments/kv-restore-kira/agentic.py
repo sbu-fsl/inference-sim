@@ -137,10 +137,10 @@ CASES = []  # (workload, DRAM GiB, disk), set in main
 ARMS = run.ARMS
 
 
-def run_one(wl, gib, disk, arm, seed, conc, total, cat, reg):
+def run_one(wl, gib, disk, arm, seed, conc, total, cat, reg, evict="lru", dtype="auto"):
     stem = TRACES / wl
-    sc = run.scenario("agentic", GPU_UTIL, 0 if arm == "no-offload" else gib, disk)
-    tag = f"{wl}-{gib}g-{disk}-{arm}-s{seed}"
+    sc = run.scenario("agentic", GPU_UTIL, 0 if arm == "no-offload" else gib, disk, evict, dtype)
+    tag = f"{wl}-{gib}g-{disk}-{arm}-s{seed}" + (f"-{evict}" if evict != "lru" else "") + (f"-{dtype}" if dtype != "auto" else "")
     raw = run.WORK / "raw-agentic"
     raw.mkdir(parents=True, exist_ok=True)
     e = raw / f"{tag}.energy.yaml"
@@ -164,6 +164,7 @@ def run_one(wl, gib, disk, arm, seed, conc, total, cat, reg):
     tiers = i.get("io_bytes_by_tier", {})
     sec = [v for t, v in tiers.items() if t != "cpu"]
     return {"case": f"{wl} {disk[5:].upper().replace('NVME', 'NVMe')} {gib}G", "arm": arm, "seed": seed,
+            "evict": evict, "dtype": "bf16" if dtype == "auto" else dtype,
             "requests": len(rows), "completed": len(done), "gpu_j": c["gpu_j"], "io_j": c.get("io_j", 0.0),
             "total_j": c.get("total_j", c["gpu_j"]), "out_tokens_j": c.get("total_j_per_output_token", c["j_per_output_token"]),
             "prefill_tokens": i["prefill_tokens"], "dram_load_gb": tiers.get("cpu", {}).get("load", 0) / 1e9,
@@ -185,39 +186,57 @@ def main():
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--python", default=sys.executable, help="a python with pyyaml, for derive_graph.py")
+    ap.add_argument("--study", choices=("agentic", "eviction-compression"), default="agentic",
+                    help="eviction-compression: FIFO vs LRU CPU-tier eviction and fp8 vs bf16 KV, NVMe only, against "
+                         "the lru/bf16 rows of results-agentic.json")
     a = ap.parse_args()
     run.WORK.mkdir(exist_ok=True)
     subprocess.run(["go", "build", "-o", str(run.WORK / "blis"), "main.go"], cwd=run.REPO, check=True)
     cat, reg = run.build_overlays(a.python)
     for wl in LOAD:
         print(wl, stats(convert(wl)), file=sys.stderr)
-    jobs = [(wl, gib, disk, arm, s) for wl in LOAD for gib in DRAM for disk in DISKS for arm in ARMS
-            for s in range(1, a.seeds + 1)]
-    for wl, gib, disk, arm, _ in jobs:  # shared scenario files, written before the parallel runs
-        run.scenario("agentic", GPU_UTIL, 0 if arm == "no-offload" else gib, disk)
+    seeds = range(1, a.seeds + 1)
+    if a.study == "agentic":
+        jobs = [(wl, gib, disk, arm, s, "lru", "auto") for wl in LOAD for gib in DRAM for disk in DISKS for arm in ARMS
+                for s in seeds]
+    else:  # FIFO only where the CPU tier is read; fp8 under every arm
+        jobs = [(wl, gib, "ibm1_nvme", arm, s, ev, dt) for wl in LOAD for gib in DRAM for s in seeds
+                for arm, ev, dt in [(x, "fifo", "auto") for x in ("restore", "io_aware")] + [(x, "lru", "fp8") for x in ARMS]]
+    for wl, gib, disk, arm, _, ev, dt in jobs:  # shared scenario files, written before the parallel runs
+        run.scenario("agentic", GPU_UTIL, 0 if arm == "no-offload" else gib, disk, ev, dt)
     jobs.sort(key=lambda j: j[0] != "weka")  # longest first
     with ThreadPoolExecutor(a.jobs) as ex:
-        res = list(ex.map(lambda j: run_one(*j, *LOAD[j[0]], cat, reg), jobs))
-    (run.HERE / "results-agentic.json").write_text(json.dumps({"load": LOAD, "runs": res}, indent=1) + "\n")
-    table(res)
+        res = list(ex.map(lambda j: run_one(*j[:5], *LOAD[j[0]], cat, reg, *j[5:]), jobs))
+    if a.study == "agentic":
+        (run.HERE / "results-agentic.json").write_text(json.dumps({"load": LOAD, "runs": res}, indent=1) + "\n")
+        table(res, [(arm, "lru", "bf16") for arm in ARMS], "results-agentic.md", HEADER)
+        return
+    base = [dict(r, evict="lru", dtype="bf16") for r in json.loads((run.HERE / "results-agentic.json").read_text())["runs"]
+            if "NVMe" in r["case"] and r["seed"] in seeds]
+    (run.HERE / "results-eviction-compression.json").write_text(json.dumps({"load": LOAD, "runs": res}, indent=1) + "\n")
+    variants = [(arm, ev, dt) for arm in ARMS for ev, dt in (("lru", "bf16"), ("fifo", "bf16"), ("lru", "fp8"))]
+    table(base + res, variants, "results-eviction-compression.md", HEADER_EC)
 
 
-def table(res):
+def table(res, variants, out, header):
     keys = ["completed", "requests", "total_j", "gpu_j", "io_j", "out_tokens_j", "prefill_tokens", "dram_load_gb",
             "disk_read_gb", "disk_write_gb", "ttft_p50_s", "e2e_mean_s"]
-    lines = ["| case | arm | completed / requests | total kJ | GPU kJ | I/O kJ | J/output token | prefill Mtok | "
+    lines = ["| case | arm | eviction | KV | completed / requests | total kJ | GPU kJ | I/O kJ | J/output token | prefill Mtok | "
              "DRAM→GPU GB | disk read GB | disk write GB | TTFT p50 s | E2E mean s |",
-             "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
+             "|---|---|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
     cases = list(dict.fromkeys(r["case"] for r in res))
     for c in cases:
-        for arm in ARMS:
-            rs = [r for r in res if r["case"] == c and r["arm"] == arm]
+        for arm, ev, dt in variants:
+            rs = [r for r in res if r["case"] == c and r["arm"] == arm and r.get("evict", "lru") == ev
+                  and r.get("dtype", "bf16") == dt]
+            if not rs:
+                continue
             m = {k: statistics.mean(r[k] for r in rs) for k in keys}
-            lines.append(f"| {c} | {arm} | {m['completed']:.0f} / {m['requests']:.0f} | {m['total_j'] / 1e3:.1f} | "
+            lines.append(f"| {c} | {arm} | {ev} | {dt} | {m['completed']:.0f} / {m['requests']:.0f} | {m['total_j'] / 1e3:.1f} | "
                          f"{m['gpu_j'] / 1e3:.1f} | {m['io_j'] / 1e3:.2f} | {m['out_tokens_j']:.3f} | "
                          f"{m['prefill_tokens'] / 1e6:.2f} | {m['dram_load_gb']:.1f} | {m['disk_read_gb']:.1f} | "
                          f"{m['disk_write_gb']:.1f} | {m['ttft_p50_s']:.2f} | {m['e2e_mean_s']:.2f} |")
-    (run.HERE / "results-agentic.md").write_text(HEADER + "\n".join(lines) + "\n")
+    (run.HERE / out).write_text(header + "\n".join(lines) + "\n")
     print("\n".join(lines))
 
 
@@ -256,6 +275,35 @@ def stats(stem):
     rows = list(csv.DictReader(open(f"{stem}.csv")))
     sess = {r["session_id"] for r in rows}
     return {"sessions": len(sess), "requests": len(rows)}
+
+
+
+
+HEADER_EC = """# CPU DRAM eviction (FIFO vs LRU) and KV compression (fp8 vs bf16) on public agentic traces
+
+`python3 experiments/kv-restore-kira/agentic.py --study eviction-compression` (4 Dec 2026, branch kv-restore-policies).
+Same model, GPU, workloads, load and energy model as results-agentic.md; NVMe disk only, 32 and 128 GiB DRAM, mean
+over 3 seeds per cell (the same sessions per seed in every row). The lru/bf16 rows are results-agentic.md's.
+
+- **eviction**: the CPU DRAM tier's `eviction_policy`. lru is vLLM's; fifo evicts in insertion order and no hit
+  refreshes a chunk (vLLM ships no FIFO; BLIS models it as an out-of-tree policy). FIFO runs only under restore and
+  io_aware, the arms that read the DRAM tier.
+- **KV**: `kv_cache_dtype`. fp8 halves KV bytes per token, so the GPU holds twice the tokens and every DRAM/disk
+  transfer carries half the bytes. Its accuracy loss is not modelled.
+
+Reading the table (per-seed changes against the lru/bf16 row of the same seed):
+- **Eviction is second order.** FIFO is within ±4% of LRU on 17 of the 18 seed pairs under restore and on most under
+  io_aware. Under io_aware at 128 GiB FIFO costs more on every seed (weka +0.3 to +1.6%, exgentic +1.9 to +5.3%,
+  freeinference +0.5 to +11.1%), consistent with FIFO evicting a reused prefix's head first. Under restore on weka FIFO is
+  0.1 to 2.0% cheaper on all 6 seeds, where both read heavily from disk.
+- **fp8 is first order.** It cuts total energy in every cell: 13.5 to 21% (exgentic restore), 33 to 37% (weka
+  no-offload), 55 to 56% (weka restore at 32 GiB), up to 72% (freeinference no-offload). Most of it is GPU capacity
+  (twice the tokens, so far less prefill), but at near-equal prefill (exgentic restore 32 GiB, 5.11 vs 5.24 Mtok) it
+  still costs 18% less, so the kernel prices each step cheaper too.
+- With fp8 the offload tiers matter less: on exgentic and freeinference the working set fits on the GPU and every
+  arm lands within about 5% of fp8 no-offload. On weka (contexts up to 256K) fp8 plus restore is still best.
+
+"""
 
 
 if __name__ == "__main__":
