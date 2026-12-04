@@ -104,7 +104,7 @@ def build_overlays(py):
 
 def scenario(cls, util, gib, disk):
     name = f"kira-{cls}-u{util:.4f}-{gib}g-{disk or 'none'}"
-    mml = 66112 if cls == "agent" else 8192  # KIRA's max-model-len (+256 for the warm round's carried output)
+    mml = {"agent": 66112, "chat": 8192}.get(cls, 262144)  # KIRA's max-model-len (+256 for the warm round's carried output); else Qwen3-4B's context
     off = ""
     if gib:
         off = (f"offload:\n  connector: OffloadingConnector\n  spec: TieringOffloadingSpec\n  eviction_policy: lru\n"
