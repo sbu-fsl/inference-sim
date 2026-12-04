@@ -56,7 +56,7 @@ type KVOffloadConfig struct {
 	TokensPerHash int64
 
 	// EvictionPolicy is vLLM's eviction_policy: which block is dropped. vLLM default
-	// "lru"; "arc" also accepted.
+	// "lru"; "arc" and "fifo" (BLIS-modelled, not a vLLM policy) also accepted.
 	EvictionPolicy string
 
 	// OffloadPromptOnly is vLLM's offload_prompt_only. vLLM DEFAULT TRUE (trap 1):
@@ -232,6 +232,8 @@ type KVOffloadTier struct {
 const (
 	kvOffloadEvictionLRU = "lru"
 	kvOffloadEvictionARC = "arc"
+	// kvOffloadEvictionFIFO is not a vLLM policy: BLIS models it as an out-of-tree one.
+	kvOffloadEvictionFIFO = "fifo"
 
 	kvOffloadTierFS = "fs"
 
@@ -273,8 +275,8 @@ func (c KVOffloadConfig) Validate() error {
 	if c.TokensPerHash <= 0 {
 		return fmt.Errorf("kv_offload: tokens_per_hash must be > 0, got %d", c.TokensPerHash)
 	}
-	if c.EvictionPolicy != kvOffloadEvictionLRU && c.EvictionPolicy != kvOffloadEvictionARC {
-		return fmt.Errorf("kv_offload: eviction_policy must be %q or %q, got %q", kvOffloadEvictionLRU, kvOffloadEvictionARC, c.EvictionPolicy)
+	if c.EvictionPolicy != kvOffloadEvictionLRU && c.EvictionPolicy != kvOffloadEvictionARC && c.EvictionPolicy != kvOffloadEvictionFIFO {
+		return fmt.Errorf("kv_offload: eviction_policy must be %q, %q or %q, got %q", kvOffloadEvictionLRU, kvOffloadEvictionARC, kvOffloadEvictionFIFO, c.EvictionPolicy)
 	}
 	for i, t := range c.Tiers {
 		if err := t.validate(i); err != nil {

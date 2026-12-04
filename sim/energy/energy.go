@@ -76,6 +76,30 @@ type Config struct {
 	TDP           *tdpYAML  `yaml:"tdp"`
 	Utilization   *utilYAML `yaml:"utilization"`
 	ResourceShare *rsYAML   `yaml:"resource_share"`
+	IO            *ioYAML   `yaml:"io"`
+}
+
+// ioYAML prices KV-offload I/O: the energy of moving a GB between host memory and the GPU (PCIe
+// plus DRAM), counted on every offload load and store.
+type ioYAML struct {
+	HostGPUJPerGB   float64 `yaml:"host_gpu_j_per_gb"`
+	SecondaryJPerGB float64 `yaml:"secondary_j_per_gb"`
+}
+
+// SecondaryJPerByte is the io block's secondary-tier price in J/byte, 0 without one.
+func (c Config) SecondaryJPerByte() float64 {
+	if c.IO == nil {
+		return 0
+	}
+	return c.IO.SecondaryJPerGB / 1e9
+}
+
+// IOJPerByte is the io block's price in J/byte, 0 without one.
+func (c Config) IOJPerByte() float64 {
+	if c.IO == nil {
+		return 0
+	}
+	return c.IO.HostGPUJPerGB / 1e9
 }
 
 type tdpYAML struct {
@@ -131,7 +155,8 @@ func build(c Config, tp int) (sim.PowerModel, error) {
 	if tp < 1 {
 		return nil, fmt.Errorf("tensor-parallel width %d < 1", tp)
 	}
-	if err := nonNeg("idle_w", c.IdleW, "pue", c.PUE, "carbon_g_per_kwh", c.CarbonGPerKWh); err != nil {
+	if err := nonNeg("idle_w", c.IdleW, "pue", c.PUE, "carbon_g_per_kwh", c.CarbonGPerKWh,
+		"io.host_gpu_j_per_gb", c.IOJPerByte()*1e9, "io.secondary_j_per_gb", c.SecondaryJPerByte()*1e9); err != nil {
 		return nil, err
 	}
 	if c.PUE < 1 {

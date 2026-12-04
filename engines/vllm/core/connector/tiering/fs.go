@@ -308,6 +308,9 @@ type FSJob struct {
 	Store bool
 	// Chunks is the job's chunk count, each a block file of BlockBytes.
 	Chunks int
+	// Present is, for a store, how many of its chunks' files already exist: Run skips them
+	// (_store_block, io.py:98-100), so they move no bytes.
+	Present int
 	// Req is the request the job serves.
 	Req string
 }
@@ -316,7 +319,15 @@ type FSJob struct {
 func (t *FSTier) Jobs() []FSJob {
 	out := make([]FSJob, 0, len(t.queued))
 	for _, j := range t.queued {
-		out = append(out, FSJob{ID: j.id, Store: j.store, Chunks: len(j.keys), Req: j.req})
+		fj := FSJob{ID: j.id, Store: j.store, Chunks: len(j.keys), Req: j.req}
+		if j.store {
+			for _, p := range j.paths {
+				if t.files.Exists(p) {
+					fj.Present++
+				}
+			}
+		}
+		out = append(out, fj)
 	}
 	return out
 }

@@ -260,7 +260,7 @@ func buildOffload(s *sched.Scheduler, c *offloadConfig, spec sched.Spec, method 
 		return nil, err
 	}
 	conn, err := offloading.New(offloading.Config{Groups: groups, KVGroups: kvGroups, BlocksPerChunk: bpc, TokensPerHash: s.KV.HashBlockSize(),
-		NumChunks: chunks, OffloadPromptOnly: promptOnly, PrefixCaching: prefixCaching, Workers: world, EagleGroups: eagle,
+		NumChunks: chunks, EvictionPolicy: c.EvictionPolicy, OffloadPromptOnly: promptOnly, PrefixCaching: prefixCaching, Workers: world, EagleGroups: eagle,
 		Manager: tiers.manager()})
 	if err != nil {
 		return nil, fmt.Errorf("vllm: %w", err)

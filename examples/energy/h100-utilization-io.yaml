@@ -1,0 +1,10 @@
+# h100-utilization.yaml plus KV-offload I/O energy. host_gpu_j_per_gb is a placeholder to calibrate,
+# not a measurement: DRAM access at 20-40 pJ/bit (Horowitz, "Computing's energy problem", ISSCC 2014:
+# 1.3-2.6 nJ per 64-bit access) is 0.16-0.33 J/GB; PCIe and HBM add to it. 0.3 J/GB is that range's top.
+# secondary_j_per_gb is a placeholder too: a drive's active power over its bandwidth, e.g. an NVMe SSD
+# drawing ~6 W at ~3 GB/s is ~2 J/GB; a SATA SSD is several times that. Use your drive's measured figures.
+model: utilization
+idle_w: 60
+pue: 1.0
+utilization: {max_w: 700, mfu_sat: 0.45, gamma: 0.7, peak_tflops: 989.5, active_params_b: 8.0}
+io: {host_gpu_j_per_gb: 0.3, secondary_j_per_gb: 2.0}

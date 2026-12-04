@@ -548,6 +548,22 @@ func TestRunCmd_KernelBackend_KVOffload(t *testing.T) {
 	if strings.Contains(stderr, "panic:") {
 		t.Errorf("refused by a panic rather than an error:\n%s", lastLines(stderr, 10))
 	}
+
+	// fifo (a BLIS-modelled policy vLLM does not ship) runs, and its trace replays byte-identically.
+	fifo := writeOffloadScenario(t, testScenarios, scenario, "", strings.Replace(block, "  tiers:\n", "  eviction_policy: fifo\n  tiers:\n", 1))
+	fcommon := []string{"--scenarios", fifo, "--scenario", scenario, "--seed", "4", "--horizon", "600000000"}
+	fprefix := filepath.Join(t.TempDir(), "fifo")
+	fRun, stderr, err := runKernelCLI(t, append([]string{"run", "--trace-output", fprefix, "--num-requests", "30", "--rate", "10"}, fcommon...)...)
+	if err != nil || !completedIs(fRun, 30) {
+		t.Fatalf("a fifo offload run: err=%v\n%s\n%s", err, fRun, lastLines(stderr, 3))
+	}
+	fRep, stderr, err := runKernelCLI(t, append([]string{"replay", "--trace-header", fprefix + ".yaml", "--trace-data", fprefix + ".csv"}, fcommon...)...)
+	if err != nil {
+		t.Fatalf("fifo replay: %v\n%s", err, lastLines(stderr, 3))
+	}
+	if inv13View(t, fRep) != inv13View(t, fRun) {
+		t.Errorf("the fifo run's replay differs from the run\n--- run\n%s\n--- replay\n%s", fRun, fRep)
+	}
 }
 
 // isWholeTicksRoundedUp states the rounding rule for a kernel duration of ns nanoseconds

@@ -1541,6 +1541,7 @@ func init() {
 	// Saturation trace flags (#1516): --detectors + --saturation-report.
 	registerDetectorFlags(runCmd)
 	registerEnergyFlags(runCmd)
+	registerKVRestoreFlags(runCmd)
 	// The Result document's encoding, file and summary view (#1871).
 	registerResultFlags(runCmd)
 

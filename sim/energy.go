@@ -43,6 +43,13 @@ type EnergyConfig struct {
 	// NeedsBreakdown makes the meter refuse an engine that exposes no StepBreakdown, for a
 	// model (resource_share) that reads per-resource busy time.
 	NeedsBreakdown bool
+	// IOJPerByte prices the KV bytes the CPU tier's loads and stores move between host and GPU,
+	// in J/byte, at the bytes the cost model prices each transfer's time on
+	// (kernel.TransferDemand.Bytes); 0 is off.
+	IOJPerByte float64
+	// SecondaryJPerByte is the same for the transfers of a secondary tier (an fs, obj or p2p
+	// tier's cascades and promotions), whose device is not the host's DRAM; 0 is off.
+	SecondaryJPerByte float64
 }
 
 // StepBreakdown is the optional engine surface the meter reads per-resource busy time from.
@@ -70,6 +77,9 @@ type EnergyMeter struct {
 	decode    int64
 	pipelined bool
 	trace     []EnergyStep
+	ioBytes   int64
+	ioJ       float64
+	ioByTier  map[string]map[engine.TransferKind]int64
 }
 
 // NewEnergyMeter builds a meter for eng, or returns nil for a nil cfg. Errors are returned, not
@@ -81,6 +91,11 @@ func NewEnergyMeter(cfg *EnergyConfig, eng engine.Engine) (*EnergyMeter, error) 
 	if cfg.Model == nil || cfg.GPUs < 1 || cfg.IdleW < 0 || math.IsNaN(cfg.IdleW) || math.IsInf(cfg.IdleW, 0) {
 		return nil, fmt.Errorf("energy meter: invalid config (model nil=%v, gpus %d, idle %v W)",
 			cfg.Model == nil, cfg.GPUs, cfg.IdleW)
+	}
+	for _, v := range []float64{cfg.IOJPerByte, cfg.SecondaryJPerByte} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("energy meter: I/O energy %v J/byte must be finite and >= 0", v)
+		}
 	}
 	m := &EnergyMeter{cfg: *cfg}
 	m.breakdown, _ = eng.(StepBreakdown)
@@ -121,6 +136,37 @@ func (e *EnergyMeter) Record(b engine.Batch, startUs, durUs int64) {
 	e.prefill += int64(s.PrefillTokens)
 	e.decode += int64(s.DecodeTokens)
 }
+
+// RecordTransfer counts an offload-tier transfer's bytes by tier and direction, and charges them
+// when the tier's I/O energy is on: the CPU tier's ("cpu") at IOJPerByte, any other tier's at
+// SecondaryJPerByte.
+func (e *EnergyMeter) RecordTransfer(tier string, kind engine.TransferKind, bytes int64) {
+	if e.ioByTier == nil {
+		e.ioByTier = map[string]map[engine.TransferKind]int64{}
+	}
+	if e.ioByTier[tier] == nil {
+		e.ioByTier[tier] = map[engine.TransferKind]int64{}
+	}
+	e.ioByTier[tier][kind] += bytes
+	price := e.cfg.SecondaryJPerByte
+	if tier == "cpu" {
+		price = e.cfg.IOJPerByte
+	}
+	if price > 0 {
+		e.ioBytes += bytes
+		e.ioJ += float64(bytes) * price
+	}
+}
+
+// IOBytes is the KV bytes the instance's offload-tier transfers moved; 0 when I/O energy is off.
+func (e *EnergyMeter) IOBytes() int64 { return e.ioBytes }
+
+// IOByTier is every tier transfer's bytes by tier label and direction, priced or not. The
+// returned map is the meter's own; callers must not modify it.
+func (e *EnergyMeter) IOByTier() map[string]map[engine.TransferKind]int64 { return e.ioByTier }
+
+// IOJ is the energy (J) of those bytes.
+func (e *EnergyMeter) IOJ() float64 { return e.ioJ }
 
 // NotePipelined marks that the engine split a step by pipeline stage, which the meter does not
 // price per stage; the CLI refuses such a run when it ends rather than report it (R1).

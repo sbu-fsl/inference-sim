@@ -70,6 +70,9 @@ type Config struct {
 	TokensPerHash int
 	// NumChunks is the CPU tier's capacity in chunks (NumChunks).
 	NumChunks int
+	// EvictionPolicy is the CPU tier's eviction_policy: "" or lru is vLLM's LRU, fifo is
+	// insertion order (Check refuses any other).
+	EvictionPolicy string
 	// OffloadPromptOnly is offload_prompt_only (vllm/v1/kv_offload/base.py:617-623, default true).
 	OffloadPromptOnly bool
 	// PrefixCaching is enable_prefix_caching: with it, a chunk being loaded is tracked so a
@@ -176,6 +179,11 @@ type reqState struct {
 	// maxLoad and maxOffload are the request's max_load_tokens and max_offload_tokens
 	// (kv_transfer_params, scheduler.py:383-410@4ba787ec); -1 is unstated.
 	maxLoad, maxOffload int
+	// policyLoad is the restore policy's bound on this lookup's load (restore.go), -1 none.
+	policyLoad int
+	// cpuRun is the restore policy's count of the request's tokens past its local hit leading off in
+	// the CPU tier, taken before the lookup (cpuResident).
+	cpuRun int
 	// loadRanges are load_key_ranges: each loaded key with the token range it covers.
 	loadRanges []loadRange
 }
@@ -290,6 +298,15 @@ type Scheduler struct {
 	jobCounter int
 	jobs       map[int]*jobStatus
 	pendingOf  map[int]map[int]bool // _block_id_to_pending_jobs
+	restore    *Restore             // the restore-versus-recompute policy (restore.go); nil is vLLM's
+}
+
+// EvictionPolicy is the eviction policy the CPU tier's cache runs: lru or fifo.
+func (s *Scheduler) EvictionPolicy() string {
+	if s.cpu.lru.fifo {
+		return "fifo"
+	}
+	return "lru"
 }
 
 // New builds the connector's scheduler side.
@@ -304,6 +321,7 @@ func New(cfg Config) (*Scheduler, error) {
 		cfg.Workers = 1
 	}
 	cpu := newCPUManager(cfg.NumChunks)
+	cpu.lru.fifo = cfg.EvictionPolicy == "fifo"
 	var mgr Manager = cpuTier{cpu}
 	if cfg.Manager != nil {
 		var err error
@@ -398,9 +416,9 @@ func Check(o Options) error {
 		// (https://github.com/inference-sim/inference-sim/issues/2621).
 		return fmt.Errorf("offloading: TieringOffloadingSpec with %d secondary tier(s) is not modelled, only its CPU "+
 			"primary tier (https://github.com/inference-sim/inference-sim/issues/2621)", o.SecondaryTiers)
-	case o.EvictionPolicy != "" && o.EvictionPolicy != "lru":
+	case o.EvictionPolicy != "" && o.EvictionPolicy != "lru" && o.EvictionPolicy != "fifo":
 		// ARC (cpu/policies/arc.py:16) is https://github.com/inference-sim/inference-sim/issues/2481.
-		return fmt.Errorf("offloading: eviction_policy %q is not modelled, only lru "+
+		return fmt.Errorf("offloading: eviction_policy %q is not modelled, only lru and fifo "+
 			"(https://github.com/inference-sim/inference-sim/issues/2481)", o.EvictionPolicy)
 	case o.StoreThreshold >= 2:
 		// The admission tracker (cpu/manager.py:123-142, 272-281); TieringOffloadingSpec refuses
@@ -525,9 +543,19 @@ func (s *Scheduler) MatchedTokensOrDefer(r *sched.Request, local int) (int, bool
 	}
 	s.updateKeys(st)
 	st.localHit = local
+	st.policyLoad = -1
+	if s.restore != nil {
+		// Bounded before the lookup, so a chunk past the bound is never looked up, and so never
+		// promoted from a secondary tier (Manager.Lookup starts a promotion on a tier hit).
+		st.cpuRun = s.cpuResident(st)
+		st.policyLoad = s.restore.loadBound(max(0, st.req.NumTokens()-local), st.cpuRun)
+	}
 	n, deferred := s.lookupComplete(st)
 	if deferred {
 		return 0, false, true
+	}
+	if s.restore != nil && n > 0 {
+		n = s.capLoad(local, n, max(0, st.req.NumTokens()-local-n), st.cpuRun)
 	}
 	return n, n > 0, false
 }
@@ -594,8 +622,9 @@ func (s *Scheduler) windowLookup(keys []Key, window, initial int, a *Access) (in
 func (s *Scheduler) lookupComplete(st *reqState) (int, bool) {
 	local := st.localHit
 	maxHit := st.req.NumTokens()
-	if st.maxLoad >= 0 {
-		maxHit = min(maxHit, local+st.maxLoad)
+	limit := st.loadLimit()
+	if limit >= 0 {
+		maxHit = min(maxHit, local+limit)
 	}
 	if len(s.swa) > 0 {
 		maxHit--
@@ -615,7 +644,7 @@ func (s *Scheduler) lookupComplete(st *reqState) (int, bool) {
 			keys := st.groups[gi].keys
 			unverified := g.eagle && !eagleVerified[gi]
 			maxHit = min(maxHit, len(keys)*g.tokensPerChunk)
-			if st.maxLoad >= 0 {
+			if limit >= 0 {
 				maxHit -= maxHit % g.tokensPerChunk
 			}
 			if maxHit-local < g.tokensPerChunk {

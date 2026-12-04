@@ -178,11 +178,12 @@ func ResolveKVOffload(block *KVOffloadBlock, devices map[string]KVOffloadDevice,
 	if block.EvictionPolicy != nil {
 		cfg.EvictionPolicy = *block.EvictionPolicy
 	}
-	// The offload cache simulates LRU only; vLLM's other in-tree policy (arc) is refused here,
-	// at config time, rather than reaching the cache's constructor as a panic.
-	if cfg.EvictionPolicy != "lru" {
+	// The offload cache simulates LRU and fifo (a BLIS-modelled policy vLLM does not ship); vLLM's
+	// other in-tree policy (arc) is refused here, at config time, rather than reaching the cache's
+	// constructor as a panic.
+	if cfg.EvictionPolicy != "lru" && cfg.EvictionPolicy != "fifo" {
 		return cfg, fmt.Errorf("kv_offload: eviction_policy %q is not simulated; the offload cache "+
-			"is LRU (vLLM's arc is not yet modelled)", cfg.EvictionPolicy)
+			"is LRU or fifo (vLLM's arc is not yet modelled)", cfg.EvictionPolicy)
 	}
 
 	// offload_prompt_only: vLLM DEFAULT TRUE (trap 1).

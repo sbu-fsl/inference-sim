@@ -98,3 +98,60 @@ func TestEnergyMeter_PanicsOnBadPower(t *testing.T) {
 	}()
 	em.Record(engine.Batch{}, 0, 1)
 }
+
+// KV I/O energy is the transfers' bytes times the J/byte; off (0) it counts nothing.
+func TestEnergyMeter_IOEnergy(t *testing.T) {
+	em, err := NewEnergyMeter(&EnergyConfig{Model: constPower(1), GPUs: 2, IOJPerByte: 5e-9, SecondaryJPerByte: 2e-8}, plainEngine{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	em.RecordTransfer("cpu", engine.TransferStore, 40960)
+	em.RecordTransfer("cpu", engine.TransferLoad, 20480)
+	em.RecordTransfer("0:fs", engine.TransferStore, 10000) // a secondary tier, at its own price
+	if em.IOBytes() != 71440 {
+		t.Errorf("IOBytes = %d, want 71440", em.IOBytes())
+	}
+	if want := 61440*5e-9 + 10000*2e-8; math.Abs(em.IOJ()-want) > 1e-15 {
+		t.Errorf("IOJ = %v, want %v", em.IOJ(), want)
+	}
+	off, err := NewEnergyMeter(&EnergyConfig{Model: constPower(1), GPUs: 1}, plainEngine{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	off.RecordTransfer("cpu", engine.TransferLoad, 40960)
+	off.RecordTransfer("0:fs", engine.TransferLoad, 40960)
+	if off.IOJ() != 0 || off.IOBytes() != 0 {
+		t.Errorf("unpriced I/O counted: %d B, %v J", off.IOBytes(), off.IOJ())
+	}
+	if _, err := NewEnergyMeter(&EnergyConfig{Model: constPower(1), GPUs: 1, IOJPerByte: -1}, plainEngine{}); err == nil {
+		t.Error("negative J/byte accepted")
+	}
+}
+
+// The meter splits every tier transfer's bytes by tier and direction, priced or not, so a run
+// shows how much KV the CPU tier and each secondary tier served.
+func TestEnergyMeter_IOByTier(t *testing.T) {
+	em, err := NewEnergyMeter(&EnergyConfig{Model: constPower(1), GPUs: 1}, plainEngine{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	em.RecordTransfer("cpu", engine.TransferStore, 100)
+	em.RecordTransfer("cpu", engine.TransferLoad, 30)
+	em.RecordTransfer("cpu", engine.TransferLoad, 20)
+	em.RecordTransfer("1:disk", engine.TransferLoad, 7)
+	got := em.IOByTier()
+	want := map[string]map[engine.TransferKind]int64{
+		"cpu":    {engine.TransferStore: 100, engine.TransferLoad: 50},
+		"1:disk": {engine.TransferLoad: 7},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("IOByTier = %v, want %v", got, want)
+	}
+	for tier, kinds := range want {
+		for k, v := range kinds {
+			if got[tier][k] != v {
+				t.Errorf("IOByTier[%s][%s] = %d, want %d", tier, k, got[tier][k], v)
+			}
+		}
+	}
+}

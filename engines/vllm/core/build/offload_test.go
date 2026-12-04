@@ -199,7 +199,7 @@ func TestResolveKVOffload_Rejects(t *testing.T) {
 		{"no class no triple", func(b *KVOffloadBlock) {
 			b.SecondaryTiers[0].DeviceClass = nil
 		}, "device_class OR an explicit"},
-		{"eviction bad", func(b *KVOffloadBlock) { b.EvictionPolicy = strp("fifo") }, "eviction_policy"},
+		{"eviction bad", func(b *KVOffloadBlock) { b.EvictionPolicy = strp("mru") }, "eviction_policy"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

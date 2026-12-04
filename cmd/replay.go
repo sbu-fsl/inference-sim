@@ -726,6 +726,7 @@ func init() {
 	// Saturation trace flags (#1516): --detectors + --saturation-report.
 	registerDetectorFlags(replayCmd)
 	registerEnergyFlags(replayCmd)
+	registerKVRestoreFlags(replayCmd)
 	registerAgentXReplayFlags(replayCmd)
 	// The Result document's encoding, file and summary view (#1871).
 	registerResultFlags(replayCmd)

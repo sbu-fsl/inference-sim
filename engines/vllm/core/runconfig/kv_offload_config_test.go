@@ -71,7 +71,7 @@ func TestKVOffloadConfig_Validate(t *testing.T) {
 		{"block_size zero", func(c *KVOffloadConfig) { c.BlockSize = 0 }, "block_size"},
 		{"blocks_per_chunk zero", func(c *KVOffloadConfig) { c.BlocksPerChunk = 0 }, "blocks_per_chunk"},
 		{"tokens_per_hash zero", func(c *KVOffloadConfig) { c.TokensPerHash = 0 }, "tokens_per_hash"},
-		{"unknown eviction policy", func(c *KVOffloadConfig) { c.EvictionPolicy = "fifo" }, "eviction_policy"},
+		{"unknown eviction policy", func(c *KVOffloadConfig) { c.EvictionPolicy = "mru" }, "eviction_policy"},
 		{"tier type obj", func(c *KVOffloadConfig) { c.Tiers[0].Type = "obj" }, "type"},
 		{"tier type p2p", func(c *KVOffloadConfig) { c.Tiers[0].Type = "p2p" }, "type"},
 		{"tier type example", func(c *KVOffloadConfig) { c.Tiers[0].Type = "example" }, "type"},
