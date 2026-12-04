@@ -70,6 +70,9 @@ type Config struct {
 	TokensPerHash int
 	// NumChunks is the CPU tier's capacity in chunks (NumChunks).
 	NumChunks int
+	// EvictionPolicy is the CPU tier's eviction_policy: "" or lru is vLLM's LRU, fifo is
+	// insertion order (Check refuses any other).
+	EvictionPolicy string
 	// OffloadPromptOnly is offload_prompt_only (vllm/v1/kv_offload/base.py:617-623, default true).
 	OffloadPromptOnly bool
 	// PrefixCaching is enable_prefix_caching: with it, a chunk being loaded is tracked so a
@@ -310,6 +313,7 @@ func New(cfg Config) (*Scheduler, error) {
 		cfg.Workers = 1
 	}
 	cpu := newCPUManager(cfg.NumChunks)
+	cpu.lru.fifo = cfg.EvictionPolicy == "fifo"
 	var mgr Manager = cpuTier{cpu}
 	if cfg.Manager != nil {
 		var err error
@@ -404,9 +408,9 @@ func Check(o Options) error {
 		// (https://github.com/inference-sim/inference-sim/issues/2621).
 		return fmt.Errorf("offloading: TieringOffloadingSpec with %d secondary tier(s) is not modelled, only its CPU "+
 			"primary tier (https://github.com/inference-sim/inference-sim/issues/2621)", o.SecondaryTiers)
-	case o.EvictionPolicy != "" && o.EvictionPolicy != "lru":
+	case o.EvictionPolicy != "" && o.EvictionPolicy != "lru" && o.EvictionPolicy != "fifo":
 		// ARC (cpu/policies/arc.py:16) is https://github.com/inference-sim/inference-sim/issues/2481.
-		return fmt.Errorf("offloading: eviction_policy %q is not modelled, only lru "+
+		return fmt.Errorf("offloading: eviction_policy %q is not modelled, only lru and fifo "+
 			"(https://github.com/inference-sim/inference-sim/issues/2481)", o.EvictionPolicy)
 	case o.StoreThreshold >= 2:
 		// The admission tracker (cpu/manager.py:123-142, 272-281); TieringOffloadingSpec refuses

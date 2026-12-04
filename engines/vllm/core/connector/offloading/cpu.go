@@ -447,6 +447,9 @@ type lruPolicy struct {
 	// generation is _cache_generation, which clear advances so no request keeps a rank taken
 	// before the reset.
 	generation int
+	// fifo is eviction_policy fifo, which vLLM does not ship (BLIS models it as an out-of-tree
+	// policy): a chunk's rank is its insertion order, and no access, touch or finish changes it.
+	fifo bool
 }
 
 // heapEntry is _HeapEntry: a rank and the key it was taken for.
@@ -533,7 +536,7 @@ func (p *lruPolicy) onStoreMiss(keys []Key) { p.touchReq(keys) }
 // position takes the request's shared rank at minus that position, unless it already ranks at or
 // above it.
 func (p *lruPolicy) onRequestAccess(keys []Key, a *reqAccess) {
-	if len(keys) == 0 || a == nil {
+	if len(keys) == 0 || a == nil || p.fifo {
 		return
 	}
 	rr := p.requestRank(a)
@@ -574,7 +577,7 @@ func (p *lruPolicy) insert(k Key, c *chunk, a *reqAccess) {
 	p.chunks[k] = c
 	p.nextBorn++
 	p.born[k] = p.nextBorn
-	if pos, ok := a.positionOf(k); ok {
+	if pos, ok := a.positionOf(k); ok && !p.fifo {
 		p.ranks[k] = rank{p.requestRank(a), -pos}
 	} else {
 		p.next++
@@ -589,6 +592,9 @@ func (p *lruPolicy) insert(k Key, c *chunk, a *reqAccess) {
 // touch is _update_recency (lru.py:86-88, _assign_new_rank :63-68): each present key, in order,
 // gets the next rank.
 func (p *lruPolicy) touch(keys []Key) {
+	if p.fifo {
+		return
+	}
 	var updated []Key
 	for _, k := range keys {
 		if _, ok := p.chunks[k]; ok {
